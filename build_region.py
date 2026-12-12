@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""
+Baut ein Regionspaket (.dat) für das Spiel "TUI Cruises Kapitän".
+
+Quellen (werden beim Lauf geladen):
+  - Küsten/Land:   OpenStreetMap Land-Polygone (osmdata.openstreetmap.de), Lizenz ODbL
+  - Gelände:       Copernicus DEM GLO-30 (AWS Open Data), © DLR/Airbus, ESA
+  - Wassertiefen:  GMRT GridServer (enthält GEBCO), Lamont-Doherty Earth Observatory
+  - Gebäude, Seezeichen: OpenStreetMap über Geofabrik-Auszüge, Lizenz ODbL
+
+Paketformat (Version 1):
+  'MSFW' | uint32 Version | uint32 Länge Kopf | Kopf (JSON, UTF-8) | Datenblöcke (jeweils gzip)
+  Kopf.tiles[i]: id, bbox, kind, n, h=[off,len], coast=[off,len], bld=[off,len], nb
+  - h:     n*n int16, Höhe in Dezimetern (Wasser negativ), Zeilen von Nord nach Süd
+  - coast: int32 Ringanzahl, int32 Punktzahl je Ring, float32 Länge/Breite je Punkt
+  - bld:   float32 je Gebäude: Länge, Breite, Seite a (m), Seite b (m), Winkel (Grad), Höhe (m), Typ
+  Kopf.seamarks = [off,len] -> gzip JSON-Liste der Seezeichen
+"""
+import argparse, gzip, hashlib, io, json, math, os, shutil, struct, subprocess, sys, time, urllib.request, urllib.error, zipfile
+import numpy as np
+
+TILE = 0.25
+N_KUESTE, N_LAND, N_WASSER = 257, 129, 33
+FORMAT_VERSION = 1
+LAND_ZIP_URL = 'https://osmdata.openstreetmap.de/download/land-polygons-split-4326.zip'
+DEM_URL = 'https://copernicus-dem-30m.s3.amazonaws.com/{n}/{n}.tif'
+GMRT_URL = 'https://www.gmrt.org/services/GridServer?north={n}&west={w}&east={e}&south={s}&layer=topo&format=geotiff&resolution={res}'
+GEOFABRIK_URL = 'https://download.geofabrik.de/{p}-latest.osm.pbf'
+
+T0 = time.time()
+def log(*a):
+    print('[%6.0fs]' % (time.time() - T0), *a, flush=True)
+
+
+def download(url, path, tries=3):
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    for k in range(tries):
+        try:
+            log('Lade', url)
+            req = urllib.request.Request(url, headers={'User-Agent': 'mein-schiff-welt/1.0 (Spiel-Datenaufbereitung)'})
+            with urllib.request.urlopen(req, timeout=600) as r, open(path + '.part', 'wb') as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+            os.replace(path + '.part', path)
+            return path
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 403):
+                log('  nicht vorhanden (HTTP %d)' % e.code)
+                return None
+            log('  Fehler', e, '- neuer Versuch')
+        except Exception as e:
+            log('  Fehler', e, '- neuer Versuch')
+        time.sleep(5 * (k + 1))
+    return None
+
+
+# ---------------------------------------------------------------- Land-Polygone
+def load_land(cache, bbox):
+    import shapely
+    from pyogrio.raw import read as ogr_read
+    z = download(LAND_ZIP_URL, os.path.join(cache, 'land-polygons-split-4326.zip'))
+    if not z:
+        sys.exit('Land-Polygone konnten nicht geladen werden.')
+    with zipfile.ZipFile(z) as zf:
+        shp = [n for n in zf.namelist() if n.endswith('.shp')][0]
+    path = '/vsizip/' + z + '/' + shp
+    log('Lese Land-Polygone im Gebiet', bbox)
+    res = ogr_read(path, bbox=tuple(bbox), read_geometry=True)
+    geoms = shapely.from_wkb(res[2])
+    log('  %d Land-Polygonteile' % len(geoms))
+    return geoms, shapely.STRtree(geoms)
+
+
+def land_in_box(geoms, tree, box):
+    import shapely
+    idx = tree.query(box)
+    if len(idx) == 0:
+        return None
+    parts = [shapely.intersection(geoms[i], box) for i in idx]
+    parts = [p for p in parts if not p.is_empty]
+    if not parts:
+        return None
+    u = shapely.union_all(parts)
+    return None if u.is_empty else u
+
+
+# ---------------------------------------------------------------- Kachelplan
+def plan_tiles(bbox, geoms, tree):
+    import shapely
+    w0, s0, e0, n0 = bbox
+    cols = int(math.ceil((e0 - w0) / TILE)); rows = int(math.ceil((n0 - s0) / TILE))
+    frac = {}
+    for r in range(rows):
+        for c in range(cols):
+            w, s = w0 + c * TILE, s0 + r * TILE
+            box = shapely.box(w, s, w + TILE, s + TILE)
+            land = land_in_box(geoms, tree, box)
+            frac[(r, c)] = 0.0 if land is None else land.area / box.area
+    kinds = {}
+    coastal = {k for k, f in frac.items() if 0.0005 < f < 0.9995}
+    for (r, c), f in frac.items():
+        near = any((r + dr, c + dc) in coastal for dr in (-1, 0, 1) for dc in (-1, 0, 1))
+        if (r, c) in coastal:
+            kinds[(r, c)] = 'kueste'
+        elif near and f >= 0.9995:
+            kinds[(r, c)] = 'land'
+        elif near:
+            kinds[(r, c)] = 'wasser'
+    log('Kacheln: %d Küste, %d Land, %d Wasser (von %d)' % (
+        sum(1 for v in kinds.values() if v == 'kueste'), sum(1 for v in kinds.values() if v == 'land'),
+        sum(1 for v in kinds.values() if v == 'wasser'), rows * cols))
+    return kinds, cols, rows
+
+
+# ---------------------------------------------------------------- Raster lesen
+class RasterQuelle:
+    def __init__(self, cache):
+        self.cache = cache
+        self.dem = {}
+        self.gmrt = {}
+
+    def _dem_name(self, lat, lon):
+        ns = 'N' if lat >= 0 else 'S'; ew = 'E' if lon >= 0 else 'W'
+        return 'Copernicus_DSM_COG_10_%s%02d_00_%s%03d_00_DEM' % (ns, abs(lat), ew, abs(lon))
+
+    def dem_ds(self, lat, lon):
+        import rasterio
+        key = (lat, lon)
+        if key not in self.dem:
+            url = '/vsicurl/' + DEM_URL.format(n=self._dem_name(lat, lon))
+            try:
+                self.dem[key] = rasterio.open(url)
+            except Exception:
+                self.dem[key] = None
+        return self.dem[key]
+
+    def gmrt_ds(self, lat, lon):
+        import rasterio
+        key = (lat, lon)
+        if key not in self.gmrt:
+            path = os.path.join(self.cache, 'gmrt_%d_%d.tif' % (lat, lon))
+            ok = None
+            for res in ('high', 'med'):
+                url = GMRT_URL.format(n=lat + 1, s=lat, w=lon, e=lon + 1, res=res)
+                ok = download(url, path, tries=2)
+                if ok:
+                    break
+            ds = None
+            if ok:
+                try:
+                    ds = rasterio.open(path)
+                except Exception as e:
+                    log('  GMRT-Datei unlesbar', e)
+            self.gmrt[key] = ds
+        return self.gmrt[key]
+
+    def sample(self, which, w, s, e, n, N):
+        """Füllt ein N*N-Raster (Zellmitten) aus allen 1°-Quellkacheln, NaN wo keine Daten."""
+        import rasterio
+        from rasterio.warp import reproject, Resampling
+        from rasterio.transform import from_bounds
+        out = np.full((N, N), np.nan, dtype=np.float32)
+        dst_t = from_bounds(w, s, e, n, N, N)
+        for lat in range(int(math.floor(s)), int(math.ceil(n))):
+            for lon in range(int(math.floor(w)), int(math.ceil(e))):
+                ds = self.dem_ds(lat, lon) if which == 'dem' else self.gmrt_ds(lat, lon)
+                if ds is None:
+                    continue
+                tmp = np.full((N, N), np.nan, dtype=np.float32)
+                try:
+                    reproject(source=rasterio.band(ds, 1), destination=tmp, src_transform=ds.transform, src_crs=ds.crs,
+                              dst_transform=dst_t, dst_crs='EPSG:4326', resampling=Resampling.bilinear,
+                              src_nodata=ds.nodata, dst_nodata=np.nan)
+                except Exception as ex:
+                    log('  Lesefehler', which, lat, lon, ex)
+                    continue
+                m = ~np.isnan(tmp)
+                out[m] = tmp[m]
+        return out
+
+
+def rasterize_land(land, w, s, e, n, N):
+    if land is None:
+        return np.zeros((N, N), dtype=bool)
+    from rasterio.features import rasterize
+    from rasterio.transform import from_bounds
+    return rasterize([(land, 1)], out_shape=(N, N), transform=from_bounds(w, s, e, n, N, N), fill=0, dtype='uint8').astype(bool)
+
+
+def heights(kind, land_mask, dem, bathy, N, lat_mid):
+    from scipy.ndimage import distance_transform_edt
+    cell_m = TILE / N * 111320.0 * max(math.cos(math.radians(lat_mid)), 0.2)
+    h = np.zeros((N, N), dtype=np.float32)
+    # Land: Gelände, mindestens 0,5 m
+    land_val = np.where(np.isnan(dem), np.where(np.isnan(bathy), 2.0, np.maximum(bathy, 2.0)), dem)
+    h[land_mask] = np.maximum(land_val[land_mask], 0.5)
+    # Wasser: Tiefe; wo Daten fehlen oder zu flach, Schätzung aus Uferabstand
+    water = ~land_mask
+    if water.any():
+        dist = distance_transform_edt(water) * cell_m if land_mask.any() else np.full((N, N), 5000.0)
+        guess = -np.minimum(1.0 + dist * 0.05, 40.0)
+        b = np.where(np.isnan(bathy), guess, bathy)
+        b = np.minimum(b, -0.5)
+        # grobe Tiefendaten in Ufernähe mit Schätzung mischen
+        wgt = np.clip(dist / 400.0, 0, 1)
+        b = b * wgt + np.minimum(guess, b) * (1 - wgt)
+        h[water] = b[water]
+    return h
+
+
+# ---------------------------------------------------------------- Vektoren
+def encode_coast(land):
+    import shapely
+    if land is None:
+        return b''
+    land = shapely.simplify(land, 0.00003, preserve_topology=True)
+    rings = []
+    polys = list(land.geoms) if hasattr(land, 'geoms') else [land]
+    for p in polys:
+        if p.geom_type != 'Polygon' or p.is_empty:
+            continue
+        rings.append(np.asarray(p.exterior.coords, dtype=np.float32))
+        for r in p.interiors:
+            rings.append(np.asarray(r.coords, dtype=np.float32))
+    head = struct.pack('<i', len(rings)) + b''.join(struct.pack('<i', len(r)) for r in rings)
+    return head + b''.join(r.tobytes() for r in rings)
+
+
+BTYP = {'house': 1, 'detached': 1, 'residential': 2, 'apartments': 2, 'terrace': 1, 'commercial': 3, 'retail': 3, 'office': 3,
+        'industrial': 4, 'warehouse': 4, 'church': 5, 'cathedral': 5, 'chapel': 5, 'lighthouse': 6, 'hotel': 3, 'school': 3}
+BHOEHE = {1: 7, 2: 13, 3: 12, 4: 10, 5: 22, 6: 25, 0: 9}
+
+
+def parse_h(v):
+    try:
+        return float(str(v).replace('m', '').replace(',', '.').strip().split(' ')[0])
+    except Exception:
+        return None
+
+
+def osm_features(paths, bbox, cache, keep_tile):
+    """Gebäude und Seezeichen aus Geofabrik-Auszügen (osmium-tool)."""
+    import shapely
+    from shapely.geometry import shape
+    bld, sea, seen = {}, [], set()
+    if not shutil.which('osmium'):
+        log('WARNUNG: osmium-tool fehlt, Gebäude und Seezeichen werden übersprungen')
+        return bld, sea
+    w, s, e, n = bbox
+    for p in paths:
+        src = download(GEOFABRIK_URL.format(p=p), os.path.join(cache, p.replace('/', '_') + '.osm.pbf'))
+        if not src:
+            continue
+        cut = os.path.join(cache, 'cut.osm.pbf'); flt = os.path.join(cache, 'filt.osm.pbf'); gj = os.path.join(cache, 'f.geojsonseq')
+        try:
+            subprocess.run(['osmium', 'extract', '-b', '%f,%f,%f,%f' % (w, s, e, n), src, '-o', cut, '--overwrite', '-s', 'smart'], check=True)
+            subprocess.run(['osmium', 'tags-filter', cut, 'wr/building', 'nwr/seamark:type', '-o', flt, '--overwrite'], check=True)
+            subprocess.run(['osmium', 'export', flt, '-f', 'geojsonseq', '-o', gj, '--overwrite', '--add-unique-id=type_id'], check=True)
+        except subprocess.CalledProcessError as ex:
+            log('  osmium-Fehler bei', p, ex)
+            continue
+        nb = ns = 0
+        with open(gj, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip().lstrip('\x1e')
+                if not line:
+                    continue
+                try:
+                    ft = json.loads(line)
+                except Exception:
+                    continue
+                fid = ft.get('id')
+                if fid in seen:
+                    continue
+                seen.add(fid)
+                tags = ft.get('properties') or {}
+                try:
+                    g = shape(ft['geometry'])
+                except Exception:
+                    continue
+                if 'seamark:type' in tags:
+                    pt = g.representative_point()
+                    rec = {k: v for k, v in tags.items() if k.startswith('seamark') or k == 'name'}
+                    rec['lon'] = round(pt.x, 6); rec['lat'] = round(pt.y, 6)
+                    sea.append(rec); ns += 1
+                    continue
+                if 'building' not in tags or g.geom_type not in ('Polygon', 'MultiPolygon'):
+                    continue
+                c = g.centroid
+                key = (int((c.y - s) // TILE), int((c.x - w) // TILE))
+                if not keep_tile(key):
+                    continue
+                rr = g.minimum_rotated_rectangle
+                if rr.geom_type != 'Polygon':
+                    continue
+                xy = np.asarray(rr.exterior.coords)[:4]
+                kx = 111320.0 * math.cos(math.radians(c.y)); ky = 110540.0
+                d1 = math.hypot((xy[1, 0] - xy[0, 0]) * kx, (xy[1, 1] - xy[0, 1]) * ky)
+                d2 = math.hypot((xy[2, 0] - xy[1, 0]) * kx, (xy[2, 1] - xy[1, 1]) * ky)
+                ang = math.degrees(math.atan2((xy[1, 1] - xy[0, 1]) * ky, (xy[1, 0] - xy[0, 0]) * kx))
+                typ = BTYP.get(tags.get('building'), 0)
+                hgt = parse_h(tags.get('height')) or parse_h(tags.get('building:height'))
+                if hgt is None:
+                    lv = parse_h(tags.get('building:levels'))
+                    hgt = lv * 3.0 + 1.0 if lv else BHOEHE[typ]
+                bld.setdefault(key, []).append((c.x, c.y, d1, d2, ang, min(hgt, 400.0), typ)); nb += 1
+        log('  %s: %d Gebäude, %d Seezeichen' % (p, nb, ns))
+        for x in (cut, flt, gj, src):
+            try:
+                os.remove(x)
+            except OSError:
+                pass
+    return bld, sea
+
+
+# ---------------------------------------------------------------- Hauptablauf
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--region', required=True)
+    ap.add_argument('--out', default='out')
+    ap.add_argument('--cache', default='cache')
+    ap.add_argument('--max-tiles', type=int, default=0, help='nur zum Testen')
+    ap.add_argument('--ohne-osm', action='store_true', help='Gebäude und Seezeichen auslassen')
+    a = ap.parse_args()
+    import shapely
+    regions = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'regionen.json'), encoding='utf-8'))
+    if a.region not in regions:
+        sys.exit('Unbekannte Region: %s' % a.region)
+    R = regions[a.region]
+    bbox = R['bbox']
+    os.makedirs(a.out, exist_ok=True); os.makedirs(a.cache, exist_ok=True)
+    log('Region', a.region, '-', R['name'], bbox)
+
+    geoms, tree = load_land(a.cache, bbox)
+    kinds, cols, rows = plan_tiles(bbox, geoms, tree)
+    keys = sorted(kinds.keys())
+    if a.max_tiles:
+        keys = [k for k in keys if kinds[k] == 'kueste'][:a.max_tiles]
+
+    bld, sea = ({}, []) if a.ohne_osm else osm_features(R.get('geofabrik', []), bbox, a.cache, lambda k: k in kinds)
+
+    src = RasterQuelle(a.cache)
+    data_path = os.path.join(a.cache, 'daten.bin')
+    tiles = []
+    off = 0
+    with open(data_path, 'wb') as df:
+        def put(b):
+            nonlocal off
+            z = gzip.compress(b, 6)
+            df.write(z); o = off; off += len(z)
+            return [o, len(z)]
+        for i, (r, c) in enumerate(keys):
+            kind = kinds[(r, c)]
+            w, s = bbox[0] + c * TILE, bbox[1] + r * TILE
+            e, n = w + TILE, s + TILE
+            N = {'kueste': N_KUESTE, 'land': N_LAND, 'wasser': N_WASSER}[kind]
+            box = shapely.box(w, s, e, n)
+            land = land_in_box(geoms, tree, box)
+            mask = rasterize_land(land, w, s, e, n, N)
+            dem = src.sample('dem', w, s, e, n, N) if kind != 'wasser' else np.full((N, N), np.nan, np.float32)
+            bat = src.sample('gmrt', w, s, e, n, N) if kind != 'land' else np.full((N, N), np.nan, np.float32)
+            h = heights(kind, mask, dem, bat, N, (s + n) / 2)
+            hd = np.clip(np.round(h * 10), -32767, 32767).astype('<i2')
+            b = bld.get((r, c), [])
+            t = {'id': '%d_%d' % (r, c), 'bbox': [round(w, 4), round(s, 4), round(e, 4), round(n, 4)], 'kind': kind, 'n': N,
+                 'h': put(hd.tobytes()), 'coast': put(encode_coast(land)) if kind == 'kueste' else [0, 0],
+                 'bld': put(np.asarray(b, dtype='<f4').tobytes()) if b else [0, 0], 'nb': len(b)}
+            tiles.append(t)
+            if i % 20 == 0:
+                log('Kachel %d/%d (%s) min %.1f m max %.1f m, %d Gebäude' % (i + 1, len(keys), kind, float(h.min()), float(h.max()), len(b)))
+        seamarks = put(json.dumps(sea, ensure_ascii=False).encode('utf-8'))
+
+    head = {'format': 'MSFW', 'version': FORMAT_VERSION, 'region': a.region, 'name': R['name'], 'bbox': bbox, 'tile': TILE,
+            'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'tiles': tiles, 'seamarks': seamarks, 'nSeamarks': len(sea),
+            'sources': ['OpenStreetMap-Mitwirkende (ODbL)', 'Copernicus DEM GLO-30 (ESA)', 'GMRT / GEBCO']}
+    hb = json.dumps(head, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    out = os.path.join(a.out, a.region + '.dat')
+    with open(out, 'wb') as f, open(data_path, 'rb') as df:
+        f.write(b'MSFW'); f.write(struct.pack('<II', FORMAT_VERSION, len(hb))); f.write(hb)
+        shutil.copyfileobj(df, f, 1 << 20)
+    sha = hashlib.sha256()
+    with open(out, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            sha.update(chunk)
+    info = {'datei': 'regionen/' + a.region + '.dat', 'region': a.region, 'name': R['name'], 'version': head['built'],
+            'groesse': os.path.getsize(out), 'sha256': sha.hexdigest(), 'kacheln': len(tiles),
+            'gebaeude': sum(t['nb'] for t in tiles), 'seezeichen': len(sea)}
+    json.dump(info, open(os.path.join(a.out, a.region + '.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+    log('Fertig:', out, '%.1f MB' % (info['groesse'] / 1e6), info)
+
+
+if __name__ == '__main__':
+    main()

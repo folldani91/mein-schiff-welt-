@@ -1,0 +1,73 @@
+{
+  "_hinweis": "bbox = [West, Süd, Ost, Nord] in Grad. geofabrik = Pfade auf download.geofabrik.de (ohne -latest.osm.pbf). Falsche oder fehlende Pfade werden übersprungen.",
+  "kieler_bucht": {
+    "name": "Testregion Kieler Bucht",
+    "bbox": [9.95, 54.28, 10.50, 54.58],
+    "geofabrik": ["europe/germany/schleswig-holstein"]
+  },
+  "ostsee": {
+    "name": "Ostsee und Baltikum",
+    "bbox": [9.7, 53.8, 30.4, 61.0],
+    "geofabrik": ["europe/germany/schleswig-holstein", "europe/germany/mecklenburg-vorpommern", "europe/denmark", "europe/sweden", "europe/finland", "europe/estonia", "europe/latvia", "europe/lithuania", "europe/poland"]
+  },
+  "norwegen_island_spitzbergen": {
+    "name": "Norwegen, Nordkap, Spitzbergen, Island",
+    "bbox": [-24.6, 57.8, 31.5, 79.0],
+    "geofabrik": ["europe/norway", "europe/iceland"]
+  },
+  "nordsee_grossbritannien": {
+    "name": "Nordsee, Britische Inseln, Irland, Kanalinseln",
+    "bbox": [-10.8, 49.3, 10.5, 60.9],
+    "geofabrik": ["europe/germany/hamburg", "europe/germany/bremen", "europe/germany/niedersachsen", "europe/netherlands", "europe/belgium", "europe/great-britain", "europe/ireland-and-northern-ireland", "europe/guernsey-jersey", "europe/denmark"]
+  },
+  "westeuropa": {
+    "name": "Atlantikküste Frankreich, Spanien, Portugal, Gibraltar",
+    "bbox": [-10.0, 35.5, 0.5, 49.8],
+    "geofabrik": ["europe/france", "europe/spain", "europe/portugal", "africa/morocco"]
+  },
+  "atlantikinseln_westafrika": {
+    "name": "Kanaren, Madeira, Azoren, Kapverden, Westafrika",
+    "bbox": [-31.5, 14.4, -9.3, 40.0],
+    "geofabrik": ["africa/canary-islands", "europe/portugal", "africa/cape-verde", "africa/senegal-and-gambia", "africa/morocco"]
+  },
+  "mittelmeer_west": {
+    "name": "Westliches Mittelmeer, Tyrrhenisches Meer, Malta",
+    "bbox": [-5.5, 35.5, 16.5, 44.5],
+    "geofabrik": ["europe/spain", "europe/france", "europe/italy", "europe/malta"]
+  },
+  "mittelmeer_ost_adria": {
+    "name": "Adria, Ionisches Meer, Ägäis, Türkei, Zypern, Ägypten",
+    "bbox": [12.0, 30.8, 35.0, 46.0],
+    "geofabrik": ["europe/italy", "europe/slovenia", "europe/croatia", "europe/montenegro", "europe/greece", "europe/turkey", "europe/cyprus", "africa/egypt"]
+  },
+  "orient": {
+    "name": "Arabischer Golf und Oman",
+    "bbox": [50.5, 22.5, 59.0, 27.0],
+    "geofabrik": ["asia/gcc-states"]
+  },
+  "asien_sued_suedost": {
+    "name": "Sri Lanka, Malediven, Südostasien",
+    "bbox": [72.5, 0.0, 109.5, 21.5],
+    "geofabrik": ["asia/sri-lanka", "asia/maldives", "asia/malaysia-singapore-brunei", "asia/thailand", "asia/vietnam"]
+  },
+  "ostasien": {
+    "name": "China, Taiwan, Südkorea, Japan",
+    "bbox": [113.5, 21.8, 142.0, 42.5],
+    "geofabrik": ["asia/china", "asia/taiwan", "asia/south-korea", "asia/japan"]
+  },
+  "karibik_mittelamerika": {
+    "name": "Florida, Bahamas, Karibik, Mittelamerika",
+    "bbox": [-90.5, 8.5, -59.0, 29.0],
+    "geofabrik": ["north-america/us/florida", "central-america", "north-america/mexico", "south-america/colombia"]
+  },
+  "nordamerika": {
+    "name": "US-Ostküste, Kanada, Sankt-Lorenz-Strom",
+    "bbox": [-77.0, 36.5, -57.5, 49.5],
+    "geofabrik": ["north-america/us/new-york", "north-america/us/new-jersey", "north-america/us/massachusetts", "north-america/us/virginia", "north-america/canada/nova-scotia", "north-america/canada/quebec", "north-america/canada/new-brunswick", "north-america/canada/prince-edward-island", "north-america/canada/newfoundland-and-labrador"]
+  },
+  "suedafrika_indik": {
+    "name": "Südliches Afrika, Mauritius, Réunion",
+    "bbox": [13.0, -35.5, 58.0, -18.5],
+    "geofabrik": ["africa/south-africa", "africa/namibia", "africa/mauritius", "europe/france/reunion"]
+  }
+}

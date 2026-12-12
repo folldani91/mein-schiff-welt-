@@ -1,0 +1,78 @@
+name: Welt bauen
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: 'Welche Region soll gebaut werden?'
+        required: true
+        default: 'kieler_bucht'
+        type: choice
+        options:
+          - kieler_bucht
+          - ostsee
+          - norwegen_island_spitzbergen
+          - nordsee_grossbritannien
+          - westeuropa
+          - atlantikinseln_westafrika
+          - mittelmeer_west
+          - mittelmeer_ost_adria
+          - orient
+          - asien_sued_suedost
+          - ostasien
+          - karibik_mittelamerika
+          - nordamerika
+          - suedafrika_indik
+      ohne_gebaeude:
+        description: 'Gebäude und Seezeichen auslassen (schneller Test)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  bauen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
+      CPL_VSIL_CURL_ALLOWED_EXTENSIONS: .tif
+      GDAL_HTTP_MAX_RETRY: '5'
+      GDAL_HTTP_RETRY_DELAY: '3'
+    steps:
+      - name: Dateien holen
+        uses: actions/checkout@v4
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Werkzeuge installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool
+          pip install -r requirements.txt
+
+      - name: Speicherplatz anzeigen
+        run: df -h .
+
+      - name: Regionspaket bauen
+        run: |
+          if [ "${{ inputs.ohne_gebaeude }}" = "true" ]; then EXTRA="--ohne-osm"; else EXTRA=""; fi
+          python build_region.py --region "${{ inputs.region }}" --out out --cache cache $EXTRA
+
+      - name: Paket prüfen
+        run: python pruefe_paket.py "out/${{ inputs.region }}.dat"
+
+      - name: Paket als Download bereitstellen
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: welt-${{ inputs.region }}-${{ github.run_number }}
+          name: Weltpaket ${{ inputs.region }} (Lauf ${{ github.run_number }})
+          body: Regionspaket für TUI Cruises Kapitän. Die .dat-Datei in den Ordner regionen/ des Spiels legen.
+          files: |
+            out/*.dat
+            out/*.json
