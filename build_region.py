@@ -274,11 +274,21 @@ def _rm(*xs):
             pass
 
 
+START = time.time()
+ZEITLIMIT = [320 * 60]
+
+
+class ZeitUm(Exception):
+    pass
+
+
+def zeit_um():
+    return time.time() - START > ZEITLIMIT[0]
+
+
 def osm_land(p, bbox, cache, keep_tile):
     """Ein Geofabrik-Auszug -> kompakte Zwischendatei cache/osm_<land>.npz (wird bei neuem Lauf wiederverwendet)."""
-    import shapely
     from array import array
-    from shapely.geometry import shape
     name = p.replace('/', '_')
     fertig = os.path.join(cache, 'osm_%s.npz' % name)
     if os.path.exists(fertig):
@@ -292,12 +302,13 @@ def osm_land(p, bbox, cache, keep_tile):
         return None
     cut = os.path.join(cache, 'cut.osm.pbf'); flt = os.path.join(cache, 'filt.osm.pbf'); gj = os.path.join(cache, 'f.geojsonseq')
     try:
-        subprocess.run(['osmium', 'extract', '-b', '%f,%f,%f,%f' % (w, s, e, n), src, '-o', cut, '--overwrite', '-s', 'smart'], check=True)
+        # erst filtern (macht die Datei ~10x kleiner), dann zuschneiden – deutlich schneller als umgekehrt
+        subprocess.run(['osmium', 'tags-filter', src, 'wr/building', 'nwr/seamark:type', '-o', flt, '--overwrite'], check=True)
         _rm(src)                       # große Download-Datei sofort löschen (Plattenplatz)
-        subprocess.run(['osmium', 'tags-filter', cut, 'wr/building', 'nwr/seamark:type', '-o', flt, '--overwrite'], check=True)
-        _rm(cut)
-        subprocess.run(['osmium', 'export', flt, '-f', 'geojsonseq', '-o', gj, '--overwrite'], check=True)
+        subprocess.run(['osmium', 'extract', '-b', '%f,%f,%f,%f' % (w, s, e, n), flt, '-o', cut, '--overwrite', '-s', 'smart'], check=True)
         _rm(flt)
+        subprocess.run(['osmium', 'export', cut, '-f', 'geojsonseq', '-o', gj, '--overwrite', '--geometry-types=point,polygon'], check=True)
+        _rm(cut)
     except subprocess.CalledProcessError as ex:
         log('  osmium-Fehler bei', p, ex)
         _rm(src, cut, flt, gj)
@@ -315,36 +326,69 @@ def osm_land(p, bbox, cache, keep_tile):
                 continue
             try:
                 ft = json.loads(line)
-                tags = ft.get('properties') or {}
-                g = shape(ft['geometry'])
             except Exception:
                 continue
+            tags = ft.get('properties') or {}
+            geo = ft.get('geometry') or {}
+            gt = geo.get('type'); co = geo.get('coordinates')
             if 'seamark:type' in tags:
-                pt = g.representative_point()
+                try:
+                    if gt == 'Point':
+                        px, py = co[0], co[1]
+                    else:
+                        ring = co[0] if gt == 'Polygon' else (co[0][0] if gt == 'MultiPolygon' else co)
+                        px = sum(q[0] for q in ring) / len(ring); py = sum(q[1] for q in ring) / len(ring)
+                except Exception:
+                    continue
                 rec = {k: v for k, v in tags.items() if k.startswith('seamark') or k == 'name'}
-                rec['lon'] = round(pt.x, 6); rec['lat'] = round(pt.y, 6)
+                rec['lon'] = round(px, 6); rec['lat'] = round(py, 6)
                 sea.append(rec); ns += 1
                 continue
-            if 'building' not in tags or g.geom_type not in ('Polygon', 'MultiPolygon'):
+            if 'building' not in tags or gt not in ('Polygon', 'MultiPolygon'):
                 continue
-            c = g.centroid
-            key = (int((c.y - s) // TILE), int((c.x - w) // TILE))
+            ring = co[0] if gt == 'Polygon' else co[0][0]
+            nr = len(ring) - 1
+            if nr < 3:
+                continue
+            cx = 0.0; cy = 0.0
+            for q in ring[:nr]:
+                cx += q[0]; cy += q[1]
+            cx /= nr; cy /= nr
+            key = (int((cy - s) // TILE), int((cx - w) // TILE))
             if not keep_tile(key):
                 continue
-            rr = g.minimum_rotated_rectangle
-            if rr.geom_type != 'Polygon':
-                continue
-            xy = np.asarray(rr.exterior.coords)[:4]
-            kx = 111320.0 * math.cos(math.radians(c.y)); ky = 110540.0
-            d1 = math.hypot((xy[1, 0] - xy[0, 0]) * kx, (xy[1, 1] - xy[0, 1]) * ky)
-            d2 = math.hypot((xy[2, 0] - xy[1, 0]) * kx, (xy[2, 1] - xy[1, 1]) * ky)
-            ang = math.degrees(math.atan2((xy[1, 1] - xy[0, 1]) * ky, (xy[1, 0] - xy[0, 0]) * kx))
+            # Ausrichtung = längste Kante, Maße = Ausdehnung in diesem Achsensystem (schnell, ohne shapely)
+            kx = 111320.0 * math.cos(math.radians(cy)); ky = 110540.0
+            best = -1.0; ux = 1.0; uy = 0.0
+            for k in range(nr):
+                ax = (ring[k + 1][0] - ring[k][0]) * kx; ay = (ring[k + 1][1] - ring[k][1]) * ky
+                L = ax * ax + ay * ay
+                if L > best:
+                    best = L; ux = ax; uy = ay
+            L = math.sqrt(best) or 1.0
+            ux /= L; uy /= L
+            mn1 = mn2 = 1e18; mx1 = mx2 = -1e18
+            for q in ring[:nr]:
+                dx = (q[0] - cx) * kx; dy = (q[1] - cy) * ky
+                p1 = dx * ux + dy * uy; p2 = -dx * uy + dy * ux
+                if p1 < mn1: mn1 = p1
+                if p1 > mx1: mx1 = p1
+                if p2 < mn2: mn2 = p2
+                if p2 > mx2: mx2 = p2
+            d1 = mx1 - mn1; d2 = mx2 - mn2
+            ang = math.degrees(math.atan2(uy, ux))
+            cx += ((mn1 + mx1) / 2 * ux - (mn2 + mx2) / 2 * uy) / kx
+            cy += ((mn1 + mx1) / 2 * uy + (mn2 + mx2) / 2 * ux) / ky
             typ = BTYP.get(tags.get('building'), 0)
             hgt = parse_h(tags.get('height')) or parse_h(tags.get('building:height'))
             if hgt is None:
                 lv = parse_h(tags.get('building:levels'))
                 hgt = lv * 3.0 + 1.0 if lv else BHOEHE[typ]
-            B.extend((key[0], key[1], c.x, c.y, d1, d2, ang, min(hgt, 400.0), typ)); nb += 1
+            B.extend((key[0], key[1], cx, cy, d1, d2, ang, min(hgt, 400.0), typ)); nb += 1
+            if zl % 200000 == 0 and zeit_um():
+                log('  Zeitlimit erreicht beim Lesen von %s – Teilstand wird verworfen, nächster Lauf macht hier weiter' % p)
+                _rm(gj)
+                raise ZeitUm()
     _rm(gj)
     np.savez(fertig + '.tmp.npz', b=np.frombuffer(B, dtype=np.float32), s=np.array(json.dumps(sea, ensure_ascii=False)))
     os.replace(fertig + '.tmp.npz', fertig)
@@ -359,7 +403,13 @@ def osm_features(paths, bbox, cache, keep_tile):
     if not shutil.which('osmium'):
         log('WARNUNG: osmium-tool fehlt, Gebäude und Seezeichen werden übersprungen')
         return bld, sea
-    teile = [f for f in (osm_land(p, bbox, cache, keep_tile) for p in paths) if f]
+    teile = []
+    for p in paths:
+        if zeit_um():
+            raise ZeitUm()
+        f = osm_land(p, bbox, cache, keep_tile)
+        if f:
+            teile.append(f)
     if not teile:
         return bld, sea
     # zusammenführen; doppelte Objekte aus überlappenden Auszügen (Grenzgebiete) entfernen
@@ -392,7 +442,9 @@ def main():
     ap.add_argument('--cache', default='cache')
     ap.add_argument('--max-tiles', type=int, default=0, help='nur zum Testen')
     ap.add_argument('--ohne-osm', action='store_true', help='Gebäude und Seezeichen auslassen')
+    ap.add_argument('--zeitlimit', type=int, default=320, help='Minuten; danach sauber anhalten und Zwischenstand sichern')
     a = ap.parse_args()
+    ZEITLIMIT[0] = a.zeitlimit * 60
     import shapely
     regions = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'regionen.json'), encoding='utf-8'))
     if a.region not in regions:
@@ -433,6 +485,8 @@ def main():
                 hd = z['h']; cb = z['c'].tobytes()
                 h = hd.astype(np.float32) / 10
             else:
+                if zeit_um():
+                    raise ZeitUm()
                 box = shapely.box(w, s, e, n)
                 land = land_in_box(geoms, tree, box)
                 mask = rasterize_land(land, w, s, e, n, N)
@@ -472,5 +526,18 @@ def main():
     log('Fertig:', out, '%.1f MB' % (info['groesse'] / 1e6), info)
 
 
+def ausgabe(k, v):
+    f = os.environ.get('GITHUB_OUTPUT')
+    if f:
+        with open(f, 'a') as o:
+            o.write('%s=%s\n' % (k, v))
+
+
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+        ausgabe('fertig', 'true')
+    except ZeitUm:
+        log('ZEITLIMIT: Lauf wird sauber beendet. Der Zwischenstand wird gesichert – der nächste Lauf macht dort weiter.')
+        ausgabe('fertig', 'false')
+        sys.exit(0)
