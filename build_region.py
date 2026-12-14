@@ -30,6 +30,16 @@ GMRT_URL = 'https://www.gmrt.org/services/GridServer?north={n}&west={w}&east={e}
 GEOFABRIK_URL = 'https://download.geofabrik.de/{p}-latest.osm.pbf'
 
 T0 = time.time()
+
+# Nur IPv4 verwenden: GitHub-Rechner haben kein IPv6, manche Server liefern zuerst eine IPv6-Adresse
+# ("Network is unreachable"). Gibt es keine IPv4-Adresse, bleibt alles wie gehabt.
+import socket
+_gai = socket.getaddrinfo
+def _gai4(host, *a, **k):
+    r = _gai(host, *a, **k)
+    v4 = [x for x in r if x[0] == socket.AF_INET]
+    return v4 or r
+socket.getaddrinfo = _gai4
 def log(*a):
     print('[%6.0fs]' % (time.time() - T0), *a, flush=True)
 
