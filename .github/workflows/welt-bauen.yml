@@ -28,9 +28,15 @@ on:
         required: false
         default: false
         type: boolean
+      durchlauf:
+        description: 'Durchlauf (zählt automatisch hoch, nicht ändern)'
+        required: false
+        default: '1'
+        type: string
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   bauen:
@@ -79,9 +85,10 @@ jobs:
         run: df -h . && ls -la cache || true
 
       - name: Regionspaket bauen
+        id: bau
         run: |
           if [ "${{ inputs.ohne_gebaeude }}" = "true" ]; then EXTRA="--ohne-osm"; else EXTRA=""; fi
-          python build_region.py --region "${{ inputs.region }}" --out out --cache cache $EXTRA
+          python build_region.py --region "${{ inputs.region }}" --out out --cache cache --zeitlimit 300 $EXTRA
 
       - name: Zwischenstand sichern (auch bei Abbruch)
         if: always()
@@ -92,10 +99,22 @@ jobs:
             cache/kacheln_${{ inputs.region }}
           key: welt-${{ inputs.region }}-${{ github.run_id }}
 
+      - name: Nicht fertig geworden – automatisch weitermachen
+        if: steps.bau.outputs.fertig == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          N=$(( ${{ inputs.durchlauf }} + 1 ))
+          if [ $N -gt 10 ]; then echo "Nach 10 Durchläufen abgebrochen."; exit 1; fi
+          echo "Zwischenstand gesichert. Starte Durchlauf $N …"
+          gh workflow run welt-bauen.yml --ref "${{ github.ref_name }}" -f region="${{ inputs.region }}" -f ohne_gebaeude="${{ inputs.ohne_gebaeude }}" -f durchlauf="$N"
+
       - name: Paket prüfen
+        if: steps.bau.outputs.fertig == 'true'
         run: python pruefe_paket.py "out/${{ inputs.region }}.dat"
 
       - name: Paket als Download bereitstellen
+        if: steps.bau.outputs.fertig == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: welt-${{ inputs.region }}-${{ github.run_number }}
