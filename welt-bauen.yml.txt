@@ -76,10 +76,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: |
-            cache/osm_*.npz
-            cache/kacheln_${{ inputs.region }}
-          key: welt-${{ inputs.region }}-${{ github.run_id }}
-          restore-keys: welt-${{ inputs.region }}-
+            cache/osm*.npz
+            cache/kacheln2_${{ inputs.region }}
+          key: welt2-${{ inputs.region }}-${{ github.run_id }}
+          restore-keys: welt2-${{ inputs.region }}-
 
       - name: Speicherplatz anzeigen
         run: df -h . && ls -la cache || true
@@ -95,9 +95,9 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: |
-            cache/osm_*.npz
-            cache/kacheln_${{ inputs.region }}
-          key: welt-${{ inputs.region }}-${{ github.run_id }}
+            cache/osm*.npz
+            cache/kacheln2_${{ inputs.region }}
+          key: welt2-${{ inputs.region }}-${{ github.run_id }}
 
       - name: Nicht fertig geworden – automatisch weitermachen
         if: steps.bau.outputs.fertig == 'false'
