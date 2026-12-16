@@ -1,0 +1,270 @@
+{
+  "rotes_meer_levante": {
+    "name": "Rotes Meer, Sinai, Levante, Dschibuti: Aqaba, Hurghada, Safaga, Sharm el-Sheikh, Dschidda, Yanbu, Beirut",
+    "bbox": [
+      32,
+      11,
+      44,
+      34.5
+    ],
+    "geofabrik": [
+      "africa/egypt",
+      "asia/jordan",
+      "asia/israel-and-palestine",
+      "asia/lebanon",
+      "asia/gcc-states",
+      "africa/sudan",
+      "africa/eritrea",
+      "africa/djibouti"
+    ]
+  },
+  "schwarzes_meer": {
+    "name": "Schwarzes Meer: Odessa, Batumi",
+    "bbox": [
+      28,
+      40.8,
+      42.5,
+      47
+    ],
+    "geofabrik": [
+      "europe/ukraine",
+      "europe/georgia"
+    ]
+  },
+  "arabien_sued": {
+    "name": "Arabische Halbinsel Ost und Süd: Dammam, Salalah",
+    "bbox": [
+      49.5,
+      16.5,
+      54.5,
+      27
+    ],
+    "geofabrik": [
+      "asia/gcc-states"
+    ]
+  },
+  "ostafrika_indik": {
+    "name": "Ostafrika und Indischer Ozean: Mombasa, Sansibar, Seychellen, Nosy Be, Toamasina",
+    "bbox": [
+      38.5,
+      -19,
+      56.5,
+      -3.5
+    ],
+    "geofabrik": [
+      "africa/kenya",
+      "africa/tanzania",
+      "africa/seychelles",
+      "africa/madagascar"
+    ]
+  },
+  "casablanca": {
+    "name": "Casablanca",
+    "bbox": [
+      -8,
+      33.3,
+      -7.2,
+      33.9
+    ],
+    "geofabrik": [
+      "africa/morocco"
+    ]
+  },
+  "banjul": {
+    "name": "Banjul (Gambia)",
+    "bbox": [
+      -17,
+      13,
+      -16.2,
+      13.8
+    ],
+    "geofabrik": [
+      "africa/senegal-and-gambia"
+    ]
+  },
+  "groenland_neufundland": {
+    "name": "Grönland Süd und Neufundland: Nuuk, Qaqortoq, St. John's",
+    "bbox": [
+      -56,
+      46.5,
+      -44,
+      65
+    ],
+    "geofabrik": [
+      "north-america/greenland",
+      "north-america/canada/newfoundland-and-labrador"
+    ]
+  },
+  "usa_suedost_golf": {
+    "name": "US-Südosten, Golf von Mexiko, Bermuda: Charleston, New Orleans, Galveston, Hamilton",
+    "bbox": [
+      -95.5,
+      28.8,
+      -64.3,
+      33.5
+    ],
+    "geofabrik": [
+      "north-america/us/south-carolina",
+      "north-america/us/louisiana",
+      "north-america/us/texas"
+    ]
+  },
+  "alaska_kanada_west": {
+    "name": "Alaska und Westkanada: Vancouver, Victoria, Seattle, Ketchikan, Juneau, Skagway, Sitka",
+    "bbox": [
+      -136.5,
+      47,
+      -122,
+      59.8
+    ],
+    "geofabrik": [
+      "north-america/canada/british-columbia",
+      "north-america/us/washington",
+      "north-america/us/alaska"
+    ]
+  },
+  "usa_mexiko_west": {
+    "name": "Kalifornien und mexikanische Pazifikküste: San Francisco, Los Angeles, San Diego, Ensenada, Cabo San Lucas, Puerto Vallarta, Acapulco",
+    "bbox": [
+      -123,
+      16.3,
+      -99.3,
+      38.3
+    ],
+    "geofabrik": [
+      "north-america/us/california",
+      "north-america/mexico"
+    ]
+  },
+  "hawaii": {
+    "name": "Hawaii: Honolulu, Hilo, Kahului",
+    "bbox": [
+      -160.5,
+      18.8,
+      -154.7,
+      22.4
+    ],
+    "geofabrik": [
+      "north-america/us/hawaii"
+    ]
+  },
+  "brasilien": {
+    "name": "Brasilien: Fortaleza, Recife, Salvador, Ilhéus, Rio de Janeiro, Búzios, Ilhabela, Santos",
+    "bbox": [
+      -49,
+      -25,
+      -34.5,
+      -3
+    ],
+    "geofabrik": [
+      "south-america/brazil/nordeste",
+      "south-america/brazil/sudeste",
+      "south-america/brazil/sul"
+    ]
+  },
+  "suedamerika_sued": {
+    "name": "Südamerika Süd: Montevideo, Buenos Aires, Puerto Madryn, Falkland, Ushuaia, Punta Arenas, Valparaíso",
+    "bbox": [
+      -75,
+      -56,
+      -55,
+      -32
+    ],
+    "geofabrik": [
+      "south-america/uruguay",
+      "south-america/argentina",
+      "south-america/chile"
+    ]
+  },
+  "peru_osterinsel": {
+    "name": "Callao (Lima) und Osterinsel",
+    "bbox": [
+      -109.6,
+      -27.3,
+      -76.5,
+      -11.5
+    ],
+    "geofabrik": [
+      "south-america/peru",
+      "south-america/chile"
+    ]
+  },
+  "australien_ost": {
+    "name": "Australien Ost und Süd: Sydney, Melbourne, Brisbane, Cairns, Adelaide, Hobart",
+    "bbox": [
+      138,
+      -44,
+      154,
+      -15.5
+    ],
+    "geofabrik": [
+      "australia-oceania/australia"
+    ]
+  },
+  "australien_west": {
+    "name": "Australien West und Nord: Fremantle (Perth), Darwin",
+    "bbox": [
+      114.5,
+      -33,
+      131.5,
+      -12
+    ],
+    "geofabrik": [
+      "australia-oceania/australia"
+    ]
+  },
+  "neuseeland": {
+    "name": "Neuseeland: Auckland, Tauranga, Napier, Wellington, Dunedin",
+    "bbox": [
+      170,
+      -46.5,
+      178.6,
+      -36
+    ],
+    "geofabrik": [
+      "australia-oceania/new-zealand"
+    ]
+  },
+  "suedsee_west": {
+    "name": "Südsee West: Nouméa, Port Vila, Suva",
+    "bbox": [
+      165.5,
+      -22.8,
+      179.9,
+      -13
+    ],
+    "geofabrik": [
+      "australia-oceania/new-caledonia",
+      "australia-oceania/vanuatu",
+      "australia-oceania/fiji"
+    ]
+  },
+  "suedsee_ost": {
+    "name": "Südsee Ost: Tonga, Samoa, Tahiti, Moorea, Bora Bora",
+    "bbox": [
+      -176,
+      -22,
+      -149,
+      -13
+    ],
+    "geofabrik": [
+      "australia-oceania/tonga",
+      "australia-oceania/samoa",
+      "australia-oceania/polynesie-francaise"
+    ]
+  },
+  "philippinen_borneo_bali": {
+    "name": "Philippinen, Borneo Nord, Bali: Manila, Kota Kinabalu, Muara, Benoa",
+    "bbox": [
+      114.5,
+      -9,
+      121.5,
+      15
+    ],
+    "geofabrik": [
+      "asia/philippines",
+      "asia/malaysia-singapore-brunei",
+      "asia/indonesia/nusa-tenggara"
+    ]
+  }
+}
