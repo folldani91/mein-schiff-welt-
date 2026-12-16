@@ -102,13 +102,14 @@ def load_land(cache, bbox):
 def land_in_box(geoms, tree, box):
     import shapely
     idx = tree.query(box)
-    if len(idx) == 0:
-        return None
-    parts = [shapely.intersection(geoms[i], box) for i in idx]
+    parts = [shapely.intersection(geoms[i], box) for i in idx] if len(idx) else []
     parts = [p for p in parts if not p.is_empty]
     if not parts:
-        return None
-    u = shapely.union_all(parts)
+        if PIERS['tree'] is None or not len(PIERS['tree'].query(box)):
+            return None
+        u = shapely.Polygon()
+    else:
+        u = shapely.union_all(parts)
     if WASSER['tree'] is not None and not u.is_empty:
         wi = WASSER['tree'].query(box)
         if len(wi):
@@ -119,10 +120,21 @@ def land_in_box(geoms, tree, box):
                     u = shapely.difference(u, shapely.union_all(wp))
                 except Exception:
                     pass
+    if PIERS['tree'] is not None:
+        pi = PIERS['tree'].query(box)
+        if len(pi):
+            pp = [shapely.intersection(PIERS['geoms'][i], box) for i in pi]
+            pp = [x for x in pp if not x.is_empty]
+            if pp:
+                try:
+                    u = shapely.union_all([u] + pp) if not u.is_empty else shapely.union_all(pp)
+                except Exception:
+                    pass
     return None if u.is_empty else u
 
 
 WASSER = {'geoms': None, 'tree': None}
+PIERS = {'geoms': None, 'tree': None}
 
 
 # ---------------------------------------------------------------- Kachelplan
@@ -304,7 +316,7 @@ def osm_land(p, bbox, cache, keep_tile):
     """Ein Geofabrik-Auszug -> kompakte Zwischendatei cache/osm_<land>.npz (wird bei neuem Lauf wiederverwendet)."""
     from array import array
     name = p.replace('/', '_')
-    fertig = os.path.join(cache, 'osm2_%s.npz' % name)
+    fertig = os.path.join(cache, 'osm4_%s.npz' % name)
     if os.path.exists(fertig):
         z = np.load(fertig, allow_pickle=False)
         log('  %s: aus Zwischenstand (%d Gebäude, %d Seezeichen)' % (p, len(z['b']) // 9, len(json.loads(str(z['s'])))))
@@ -317,18 +329,18 @@ def osm_land(p, bbox, cache, keep_tile):
     cut = os.path.join(cache, 'cut.osm.pbf'); flt = os.path.join(cache, 'filt.osm.pbf'); gj = os.path.join(cache, 'f.geojsonseq')
     try:
         # erst filtern (macht die Datei ~10x kleiner), dann zuschneiden – deutlich schneller als umgekehrt
-        subprocess.run(['osmium', 'tags-filter', src, 'wr/building', 'nwr/seamark:type', 'wr/natural=water', 'wr/waterway=riverbank,dock', '-o', flt, '--overwrite'], check=True)
+        subprocess.run(['osmium', 'tags-filter', src, 'wr/building', 'nwr/seamark:type', 'wr/natural=water', 'wr/waterway=riverbank,dock', 'wr/man_made=pier,breakwater,groyne,quay', '-o', flt, '--overwrite'], check=True)
         _rm(src)                       # große Download-Datei sofort löschen (Plattenplatz)
         subprocess.run(['osmium', 'extract', '-b', '%f,%f,%f,%f' % (w, s, e, n), flt, '-o', cut, '--overwrite', '-s', 'smart'], check=True)
         _rm(flt)
-        subprocess.run(['osmium', 'export', cut, '-f', 'geojsonseq', '-o', gj, '--overwrite', '--geometry-types=point,polygon'], check=True)
+        subprocess.run(['osmium', 'export', cut, '-f', 'geojsonseq', '-o', gj, '--overwrite', '--geometry-types=point,linestring,polygon'], check=True)
         _rm(cut)
     except subprocess.CalledProcessError as ex:
         log('  osmium-Fehler bei', p, ex)
         _rm(src, cut, flt, gj)
         return None
     # je Gebäude 9 Zahlen (Kachelzeile, Kachelspalte, Länge, Breite, a, b, Winkel, Höhe, Typ) – 36 Byte statt ~300 Byte als Python-Objekte
-    B = array('f'); sea = []; W = []
+    B = array('f'); sea = []; W = []; PI = []
     nb = ns = zl = nw = 0
     with open(gj, 'r', encoding='utf-8') as f:
         for line in f:
@@ -358,6 +370,35 @@ def osm_land(p, bbox, cache, keep_tile):
                     except Exception:
                         pass
                 continue
+            mm = tags.get('man_made')
+            if mm in ('pier', 'breakwater', 'groyne', 'quay'):
+                # Piers, Molen und Kaimauern: als Land ergänzen (in den Küstenpolygonen fehlen sie oft, v. a. als Linie gezeichnet)
+                try:
+                    import shapely
+                    import shapely.affinity
+                    from shapely.geometry import shape
+                    g = shape(geo)
+                    if gt in ('LineString', 'MultiLineString'):
+                        try:
+                            wm = float(str(tags.get('width', '')).replace(',', '.').split()[0])
+                        except Exception:
+                            wm = {'pier': 14.0, 'breakwater': 12.0, 'groyne': 6.0, 'quay': 8.0}[mm]
+                        wm = max(4.0, min(wm, 60.0))
+                        lat0 = g.centroid.y
+                        k = math.cos(math.radians(lat0))
+                        g2 = shapely.affinity.scale(g, xfact=k, yfact=1.0, origin=(0, lat0))
+                        g2 = g2.buffer(wm / 2 / 111320.0, cap_style=2, join_style=2)
+                        g = shapely.affinity.scale(g2, xfact=1.0 / k, yfact=1.0, origin=(0, lat0))
+                    if g.geom_type in ('Polygon', 'MultiPolygon'):
+                        g = shapely.simplify(g, 0.000005)
+                        if not g.is_valid:
+                            g = shapely.make_valid(g)
+                        if not g.is_empty:
+                            PI.append(shapely.to_wkb(g))
+                except Exception:
+                    pass
+                if 'seamark:type' not in tags:
+                    continue
             if 'seamark:type' in tags:
                 try:
                     if gt == 'Point':
@@ -418,10 +459,12 @@ def osm_land(p, bbox, cache, keep_tile):
                 raise ZeitUm()
     _rm(gj)
     wo = np.cumsum([0] + [len(x) for x in W]).astype(np.int64)
+    po = np.cumsum([0] + [len(x) for x in PI]).astype(np.int64)
     np.savez(fertig + '.tmp.npz', b=np.frombuffer(B, dtype=np.float32), s=np.array(json.dumps(sea, ensure_ascii=False)),
-             w=np.frombuffer(b''.join(W), dtype=np.uint8) if W else np.zeros(0, np.uint8), wo=wo)
+             w=np.frombuffer(b''.join(W), dtype=np.uint8) if W else np.zeros(0, np.uint8), wo=wo,
+             p=np.frombuffer(b''.join(PI), dtype=np.uint8) if PI else np.zeros(0, np.uint8), po=po)
     os.replace(fertig + '.tmp.npz', fertig)
-    log('  %s: %d Gebäude, %d Seezeichen, %d Fluss-/Hafenwasserflächen (Speicher %d MB)' % (p, nb, ns, nw, speicher()))
+    log('  %s: %d Gebäude, %d Seezeichen, %d Fluss-/Hafenwasserflächen, %d Piers/Molen (Speicher %d MB)' % (p, nb, ns, nw, len(PI), speicher()))
     del B, sea
     return fertig
 
@@ -448,7 +491,17 @@ def osm_features(paths, bbox, cache, keep_tile):
         if 'wo' in z.files and len(z['wo']) > 1:
             wb = z['w'].tobytes(); wo = z['wo']
             water.extend(shapely.from_wkb([wb[wo[i]:wo[i + 1]] for i in range(len(wo) - 1)]))
+    piers = []
+    for f in teile:
+        z = np.load(f)
+        if 'po' in z.files and len(z['po']) > 1:
+            pb = z['p'].tobytes(); po = z['po']
+            piers.extend(shapely.from_wkb([pb[po[i]:po[i + 1]] for i in range(len(po) - 1)]))
+    if piers:
+        PIERS['geoms'] = piers
+        PIERS['tree'] = shapely.STRtree(piers)
     log('Fluss- und Hafenwasserflächen: %d' % len(water))
+    log('Piers, Molen und Kaimauern: %d' % len(piers))
     # zusammenführen; doppelte Objekte aus überlappenden Auszügen (Grenzgebiete) entfernen
     A = np.concatenate([np.load(f)['b'] for f in teile]).reshape(-1, 9)
     k = np.round(A[:, 2:5].astype(np.float64) * [1e6, 1e6, 10]).astype(np.int64)
@@ -505,7 +558,7 @@ def main():
         keys = [k for k in keys if kinds[k] == 'kueste'][:a.max_tiles]
 
     src = RasterQuelle(a.cache)
-    kdir = os.path.join(a.cache, 'kacheln2_' + a.region)
+    kdir = os.path.join(a.cache, 'kacheln3_' + a.region)
     os.makedirs(kdir, exist_ok=True)
     data_path = os.path.join(a.cache, 'daten.bin')
     tiles = []
