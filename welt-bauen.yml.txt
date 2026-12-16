@@ -77,9 +77,9 @@ jobs:
         with:
           path: |
             cache/osm*.npz
-            cache/kacheln2_${{ inputs.region }}
-          key: welt2-${{ inputs.region }}-${{ github.run_id }}
-          restore-keys: welt2-${{ inputs.region }}-
+            cache/kacheln3_${{ inputs.region }}
+          key: welt3-${{ inputs.region }}-${{ github.run_id }}
+          restore-keys: welt3-${{ inputs.region }}-
 
       - name: Speicherplatz anzeigen
         run: df -h . && ls -la cache || true
@@ -96,8 +96,8 @@ jobs:
         with:
           path: |
             cache/osm*.npz
-            cache/kacheln2_${{ inputs.region }}
-          key: welt2-${{ inputs.region }}-${{ github.run_id }}
+            cache/kacheln3_${{ inputs.region }}
+          key: welt3-${{ inputs.region }}-${{ github.run_id }}
 
       - name: Nicht fertig geworden – automatisch weitermachen
         if: steps.bau.outputs.fertig == 'false'
