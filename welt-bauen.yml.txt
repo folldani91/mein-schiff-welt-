@@ -23,6 +23,26 @@ on:
           - karibik_mittelamerika
           - nordamerika
           - suedafrika_indik
+          - rotes_meer_levante
+          - schwarzes_meer
+          - arabien_sued
+          - ostafrika_indik
+          - casablanca
+          - banjul
+          - groenland_neufundland
+          - usa_suedost_golf
+          - alaska_kanada_west
+          - usa_mexiko_west
+          - hawaii
+          - brasilien
+          - suedamerika_sued
+          - peru_osterinsel
+          - australien_ost
+          - australien_west
+          - neuseeland
+          - suedsee_west
+          - suedsee_ost
+          - philippinen_borneo_bali
       ohne_gebaeude:
         description: 'Gebäude und Seezeichen auslassen (schneller Test)'
         required: false
