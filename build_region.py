@@ -300,7 +300,7 @@ def encode_coast(land):
     return head + b''.join(r.tobytes() for r in rings)
 
 
-WASSER_ARTEN = ('river', 'canal', 'harbour', 'basin', 'lock', 'tidal', 'dock', 'estuary', 'fairway', 'moat', 'stream')
+WASSER_ARTEN = ('river', 'canal', 'harbour', 'basin', 'lock', 'tidal', 'dock', 'estuary', 'fairway', 'moat', 'stream', 'lagoon')
 BTYP = {'house': 1, 'detached': 1, 'residential': 2, 'apartments': 2, 'terrace': 1, 'commercial': 3, 'retail': 3, 'office': 3,
         'industrial': 4, 'warehouse': 4, 'church': 5, 'cathedral': 5, 'chapel': 5, 'lighthouse': 6, 'hotel': 3, 'school': 3}
 BHOEHE = {1: 7, 2: 13, 3: 12, 4: 10, 5: 22, 6: 25, 0: 9}
@@ -557,7 +557,13 @@ def main():
     a = ap.parse_args()
     ZEITLIMIT[0] = a.zeitlimit * 60
     import shapely
-    regions = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'regionen.json'), encoding='utf-8'))
+    _d = os.path.dirname(os.path.abspath(__file__))
+    regions = json.load(open(os.path.join(_d, 'regionen.json'), encoding='utf-8'))
+    # Zusätzliche Regionsdateien (z. B. regionen-neu.json) werden ergänzt; bestehende Regionen bleiben unverändert
+    for _f in sorted(os.listdir(_d)):
+        if _f.startswith('regionen') and _f.endswith('.json') and _f != 'regionen.json':
+            for _k, _v in json.load(open(os.path.join(_d, _f), encoding='utf-8')).items():
+                regions.setdefault(_k, _v)
     if a.region not in regions:
         sys.exit('Unbekannte Region: %s' % a.region)
     R = regions[a.region]
