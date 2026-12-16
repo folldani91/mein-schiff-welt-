@@ -99,13 +99,13 @@ def load_land(cache, bbox):
     return geoms, shapely.STRtree(geoms)
 
 
-def land_in_box(geoms, tree, box):
+def land_in_box(geoms, tree, box, mit_piers=True):
     import shapely
     idx = tree.query(box)
     parts = [shapely.intersection(geoms[i], box) for i in idx] if len(idx) else []
     parts = [p for p in parts if not p.is_empty]
     if not parts:
-        if PIERS['tree'] is None or not len(PIERS['tree'].query(box)):
+        if not mit_piers or PIERS['tree'] is None or not len(PIERS['tree'].query(box)):
             return None
         u = shapely.Polygon()
     else:
@@ -120,7 +120,7 @@ def land_in_box(geoms, tree, box):
                     u = shapely.difference(u, shapely.union_all(wp))
                 except Exception:
                     pass
-    if PIERS['tree'] is not None:
+    if mit_piers and PIERS['tree'] is not None:
         pi = PIERS['tree'].query(box)
         if len(pi):
             pp = [shapely.intersection(PIERS['geoms'][i], box) for i in pi]
@@ -138,17 +138,38 @@ PIERS = {'geoms': None, 'tree': None}
 
 
 # ---------------------------------------------------------------- Kachelplan
-def plan_tiles(bbox, geoms, tree):
+def plan_tiles(bbox, geoms, tree, plan_path=None):
     import shapely
     w0, s0, e0, n0 = bbox
     cols = int(math.ceil((e0 - w0) / TILE)); rows = int(math.ceil((n0 - s0) / TILE))
     frac = {}
+    # Zwischenstand des Kachelplans: ein Folgelauf rechnet nur die noch fehlenden Kacheln
+    if plan_path and os.path.exists(plan_path):
+        try:
+            frac = {tuple(int(x) for x in k.split('_')): v for k, v in json.load(open(plan_path)).items()}
+            log('Kachelplan: %d von %d Kacheln aus Zwischenstand' % (len(frac), rows * cols))
+        except Exception:
+            frac = {}
+    def sichern():
+        if plan_path:
+            json.dump({'%d_%d' % k: v for k, v in frac.items()}, open(plan_path + '.tmp', 'w'))
+            os.replace(plan_path + '.tmp', plan_path)
+    n = 0
     for r in range(rows):
         for c in range(cols):
+            if (r, c) in frac:
+                continue
             w, s = w0 + c * TILE, s0 + r * TILE
             box = shapely.box(w, s, w + TILE, s + TILE)
-            land = land_in_box(geoms, tree, box)
+            land = land_in_box(geoms, tree, box, mit_piers=False)
             frac[(r, c)] = 0.0 if land is None else land.area / box.area
+            n += 1
+            if n % 200 == 0:
+                sichern()
+                if zeit_um():
+                    log('  Zeitlimit beim Kachelplan – Zwischenstand gesichert (%d/%d)' % (len(frac), rows * cols))
+                    raise ZeitUm()
+    sichern()
     kinds = {}
     coastal = {k for k, f in frac.items() if 0.0005 < f < 0.9995}
     for (r, c), f in frac.items():
@@ -551,7 +572,9 @@ def main():
     if water:
         WASSER['geoms'] = water
         WASSER['tree'] = shapely.STRtree(water)
-    kinds, cols, rows = plan_tiles(bbox, geoms, tree)
+    kdir = os.path.join(a.cache, 'kacheln3_' + a.region)
+    os.makedirs(kdir, exist_ok=True)
+    kinds, cols, rows = plan_tiles(bbox, geoms, tree, os.path.join(kdir, 'plan.json'))
     bld = {k: v for k, v in bld.items() if k in kinds}
     keys = sorted(kinds.keys())
     if a.max_tiles:
