@@ -30,6 +30,7 @@ GMRT_URL = 'https://www.gmrt.org/services/GridServer?north={n}&west={w}&east={e}
 GEOFABRIK_URL = 'https://download.geofabrik.de/{p}-latest.osm.pbf'
 
 T0 = time.time()
+OSM_STAND = {'ok': []}
 
 # Nur IPv4 verwenden: GitHub-Rechner haben kein IPv6, manche Server liefern zuerst eine IPv6-Adresse
 # ("Network is unreachable"). Gibt es keine IPv4-Adresse, bleibt alles wie gehabt.
@@ -56,10 +57,12 @@ def download(url, path, tries=6):
             os.replace(path + '.part', path)
             return path
         except urllib.error.HTTPError as e:
-            if e.code in (404, 403):
-                log('  nicht vorhanden (HTTP %d)' % e.code)
+            if e.code == 404:
+                log('  nicht vorhanden (HTTP 404)')
                 return None
-            log('  Fehler', e, '- neuer Versuch')
+            log('  Fehler', e, '- neuer Versuch (Server drosselt evtl. wegen vieler gleichzeitiger Läufe)')
+            if e.code in (403, 429):
+                time.sleep(60 * (k + 1))
         except Exception as e:
             log('  Fehler', e, '- neuer Versuch')
         try:
@@ -497,12 +500,20 @@ def osm_features(paths, bbox, cache, keep_tile):
         log('WARNUNG: osmium-tool fehlt, Gebäude und Seezeichen werden übersprungen')
         return bld, sea, []
     teile = []
+    fehlt = []
     for p in paths:
         if zeit_um():
             raise ZeitUm()
         f = osm_land(p, bbox, cache, keep_tile)
         if f:
             teile.append(f)
+        else:
+            fehlt.append(p)
+    OSM_STAND['ok'] = sorted(set(paths) - set(fehlt))
+    if fehlt:
+        log('WARNUNG: OpenStreetMap-Daten fehlen für:', ', '.join(fehlt))
+    if paths and not teile:
+        sys.exit('FEHLER: keine OpenStreetMap-Daten ladbar (Geofabrik) – ohne sie fehlen Häfen, Flüsse, Piers und Gebäude. Bitte den Lauf später erneut starten.')
     if not teile:
         return bld, sea, []
     import shapely
@@ -580,6 +591,16 @@ def main():
         WASSER['tree'] = shapely.STRtree(water)
     kdir = os.path.join(a.cache, 'kacheln3_' + a.region)
     os.makedirs(kdir, exist_ok=True)
+    stand_p = os.path.join(kdir, 'osm_stand.json')
+    alt = json.load(open(stand_p)) if os.path.exists(stand_p) else None
+    if not a.ohne_osm and (alt is None or set(OSM_STAND['ok']) - set(alt)):
+        alte = [f for f in os.listdir(kdir) if f.endswith('.npz') or f == 'plan.json']
+        if alte and (alt is None or set(OSM_STAND['ok']) - set(alt)):
+            log('Zwischenstand ohne vollständige OpenStreetMap-Daten gefunden – %d Kacheln werden neu berechnet' % len(alte))
+            for f in alte:
+                os.remove(os.path.join(kdir, f))
+    if not a.ohne_osm:
+        json.dump(OSM_STAND['ok'], open(stand_p, 'w'))
     kinds, cols, rows = plan_tiles(bbox, geoms, tree, os.path.join(kdir, 'plan.json'))
     bld = {k: v for k, v in bld.items() if k in kinds}
     keys = sorted(kinds.keys())
