@@ -1,0 +1,38 @@
+name: Weltdaten prüfen
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Dateien holen
+        uses: actions/checkout@v5
+
+      - name: Python einrichten
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Werkzeuge installieren
+        run: pip install numpy
+
+      - name: Pakete prüfen und Stichproben schneiden
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python pruefe_weltdaten.py
+
+      - name: Prüfung als Download bereitstellen
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: weltdaten-pruefung-${{ github.run_number }}
+          name: Weltdaten-Prüfung (Lauf ${{ github.run_number }})
+          body: Prüfbericht und Stichproben der Weltdaten – die ZIP-Datei an Claude schicken.
+          files: |
+            out/weltdaten_pruefung.zip
+            out/pruefung/pruefbericht.txt
