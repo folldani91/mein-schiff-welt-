@@ -336,6 +336,21 @@ def zeit_um():
     return time.time() - START > ZEITLIMIT[0]
 
 
+OSMFR_URL = 'https://download.openstreetmap.fr/extracts/{p}-latest.osm.pbf'
+
+
+def osm_quellen(p):
+    """Geofabrik zuerst; sperrt der Server (z. B. „Connection refused“), der Spiegel von OpenStreetMap France."""
+    out = [(GEOFABRIK_URL.format(p=p), 3)]
+    for q in dict.fromkeys([p, p.replace('-', '_')]):
+        out.append((OSMFR_URL.format(p=q), 3))
+    teile = p.split('/')
+    if len(teile) == 3 and '/'.join(teile[:2]) in ('south-america/brazil', 'asia/indonesia', 'south-america/chile', 'south-america/argentina'):
+        out.append((OSMFR_URL.format(p='/'.join(teile[:2])), 3))   # ganzes Land, wird danach zugeschnitten
+        out.append((GEOFABRIK_URL.format(p='/'.join(teile[:2])), 2))
+    return out
+
+
 def osm_land(p, bbox, cache, keep_tile):
     """Ein Geofabrik-Auszug -> kompakte Zwischendatei cache/osm_<land>.npz (wird bei neuem Lauf wiederverwendet)."""
     from array import array
@@ -347,7 +362,13 @@ def osm_land(p, bbox, cache, keep_tile):
         return fertig
     w, s, e, n = bbox
     src = os.path.join(cache, name + '.osm.pbf')
-    if not download(GEOFABRIK_URL.format(p=p), src):
+    ok = False
+    for url, versuche in osm_quellen(p):
+        if download(url, src, tries=versuche):
+            ok = True
+            break
+        log('  nächste Quelle …')
+    if not ok:
         log('  %s konnte nicht geladen werden – wird übersprungen' % p)
         return None
     cut = os.path.join(cache, 'cut.osm.pbf'); flt = os.path.join(cache, 'filt.osm.pbf'); gj = os.path.join(cache, 'f.geojsonseq')
