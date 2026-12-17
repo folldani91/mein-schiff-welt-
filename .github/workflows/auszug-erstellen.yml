@@ -30,7 +30,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          W="${{ inputs.region }}"
+          W=$(echo "${{ inputs.region }}" | tr '[:upper:]' '[:lower:]' | xargs)
           # alle gebauten Regionen aus den Release-Namen welt-<region>-<lauf>
           gh release list --limit 500 --json tagName --jq '.[].tagName' | grep '^welt-' | sed -E 's/^welt-(.*)-[0-9]+$/\1/' | sort -u > gebaut.txt
           if [ "$W" = "alle" ]; then
