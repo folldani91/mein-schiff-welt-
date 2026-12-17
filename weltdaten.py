@@ -6,6 +6,11 @@ Weltdaten für TUI Cruises Kapitän – baut weltweite Zusatzpakete für den Ord
   python weltdaten.py verkehr      -> out/verkehr_welt.dat     Schiffsverkehrsdichte (IMF/Weltbank, AIS 2015–2021)
   python weltdaten.py seezeichen   -> out/seezeichen_welt.json.gz  Leuchtfeuer, Verkehrstrennungsgebiete, Anker- und Sperrgebiete (OpenStreetMap)
   python weltdaten.py klima        -> out/klima_welt.dat       Monatsklima: Wind, Lufttemperatur, Wassertemperatur, Strömung, Seegang
+  python weltdaten.py hindernisse  -> out/hindernisse_welt.json.gz  Wracks, Felsen, Unterwasserhindernisse, Riffe, Lotsenversetzpunkte (OpenStreetMap)
+  python weltdaten.py wetter_tage  -> out/wetter_tage.dat      Tageswetter 2016–2025 (Wind, Lufttemperatur)
+  python weltdaten.py landmarken   -> out/landmarken.json.gz   Landmarken rund um alle Häfen (OpenStreetMap)
+  python weltdaten.py zeitzonen    -> out/zeitzonen.dat        Zeitzonen an Land und auf See
+  python weltdaten.py feiertage    -> out/feiertage.json       Feiertage 2026–2035 der Hafenländer
 
 Gemeinsames Paketformat (.dat):  4 Zeichen Kennung | uint32 Version | uint32 Kopflänge | JSON-Kopf | gzip-Blöcke
 """
@@ -98,30 +103,89 @@ def grundkarte():
                     'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['OpenStreetMap-Mitwirkende (ODbL), osmdata.openstreetmap.de']}, blobs)
 
 
+# ---------------------------------------------------------------- World Port Index laden (mehrere Wege)
+BROWSER = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15',
+           'Accept': 'text/csv,application/octet-stream,*/*;q=0.8', 'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8', 'Referer': 'https://msi.nga.mil/Publications/WPI'}
+
+
+def wpi_rows():
+    """Liefert die Zeilen des World Port Index als Liste von Dicts (Spaltennamen wie in der NGA-CSV)."""
+    def aus_csv(pfad):
+        raw = open(pfad, 'rb').read()
+        if raw[:200].lstrip().lower().startswith((b'<!doctype', b'<html')):
+            return None
+        try:
+            txt = raw.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            txt = raw.decode('latin-1')
+        rows = list(csv.DictReader(io.StringIO(txt)))
+        return rows if len(rows) > 1000 else None
+    # 1. selbst hochgeladene Datei im Repo (falls der Download gesperrt ist)
+    hier = os.path.dirname(os.path.abspath(__file__))
+    for nm in ('UpdatedPub150.csv', 'updatedpub150.csv', 'wpi.csv'):
+        for d in (hier, CACHE):
+            pf = os.path.join(d, nm)
+            if os.path.exists(pf):
+                r = aus_csv(pf)
+                if r:
+                    log('World Port Index aus Datei', pf)
+                    return r
+    # 2. NGA direkt (mit Browser-Kennung) und Spiegel
+    for i, u in enumerate(['https://msi.nga.mil/api/publications/download?key=16694622/SFH00000/UpdatedPub150.csv&type=download',
+                           'https://msi.nga.mil/api/publications/download?type=view&key=16694622/SFH00000/UpdatedPub150.csv',
+                           'https://ckan.rdas.live/dataset/ef461b79-7a50-4ffc-8327-31d71a690c6b/resource/23538e38-830f-4df1-b69d-4469fa6ee7af/download/updatedpub150.csv']):
+        pf = lade(u, os.path.join(CACHE, 'wpi_%d.csv' % i), versuche=2, min_bytes=500_000, kopf=BROWSER)
+        if pf:
+            r = aus_csv(pf)
+            if r:
+                return r
+    # 3. ArcGIS-Dienste mit dem World Port Index (Feldnamen über die Aliasse)
+    for base in ['https://arcgis.netl.doe.gov/server/rest/services/Hosted/CCS_EJ_SJ_Data/FeatureServer/17',
+                 'https://services2.arcgis.com/jUpNdisbWqRpMo35/ArcGIS/rest/services/WPI_Ports2017/FeatureServer/0']:
+        try:
+            rows, off = [], 0
+            while True:
+                q = base + '/query?' + urllib.parse.urlencode({'where': '1=1', 'outFields': '*', 'returnGeometry': 'true', 'outSR': '4326', 'f': 'json',
+                                                             'resultOffset': off, 'resultRecordCount': 1000})
+                j = json.loads(urllib.request.urlopen(urllib.request.Request(q, headers=BROWSER), timeout=120).read())
+                al = j.get('fieldAliases') or {f['name']: f.get('alias') or f['name'] for f in j.get('fields', [])}
+                fs = j.get('features', [])
+                for f in fs:
+                    a = f.get('attributes', {})
+                    r = {(al.get(k) or k): ('' if v is None else str(v)) for k, v in a.items()}
+                    g = f.get('geometry') or {}
+                    if 'y' in g:
+                        r.setdefault('Latitude', str(g['y']))
+                        r.setdefault('Longitude', str(g['x']))
+                    rows.append(r)
+                if len(fs) < 1000 and not j.get('exceededTransferLimit'):
+                    break
+                off += len(fs)
+            if len(rows) > 1000:
+                log('World Port Index über ArcGIS:', base, len(rows), 'Einträge')
+                return rows
+        except Exception as e:
+            log('  ArcGIS', base, 'Fehler:', e)
+    sys.exit('World Port Index nicht ladbar – bitte UpdatedPub150.csv von https://msi.nga.mil/Publications/WPI im iPad-Browser laden und in den Hauptordner des Repos hochladen')
+
+
 # ---------------------------------------------------------------- 2 · Welthäfen
+KURZ = {'yes': 'Y', 'no': 'N', 'large': 'L', 'medium': 'M', 'small': 'S', 'very small': 'V', 'excellent': 'E', 'good': 'G', 'fair': 'F', 'poor': 'P', 'none': 'N'}
+
+
 def haefen():
-    urls = ['https://msi.nga.mil/api/publications/download?key=16694622/SFH00000/UpdatedPub150.csv&type=download',
-            'https://ckan.rdas.live/dataset/ef461b79-7a50-4ffc-8327-31d71a690c6b/resource/23538e38-830f-4df1-b69d-4469fa6ee7af/download/updatedpub150.csv']
-    p = None
-    for u in urls:
-        p = lade(u, os.path.join(CACHE, 'wpi.csv'), min_bytes=500_000)
-        if p:
-            break
-    if not p:
-        sys.exit('World Port Index nicht ladbar')
-    raw = open(p, 'rb').read()
-    try:
-        txt = raw.decode('utf-8-sig')
-    except UnicodeDecodeError:
-        txt = raw.decode('latin-1')
-    rows = list(csv.DictReader(io.StringIO(txt)))
+    rows = wpi_rows()
     log(len(rows), 'Einträge, Spalten:', list(rows[0].keys())[:12], '…')
     cols = list(rows[0].keys())
 
     def col(*teile):
         for c in cols:
-            cl = c.lower()
+            cl = c.lower().replace('_', ' ')
             if all(t in cl for t in teile):
+                return c
+        for c in cols:  # ArcGIS-Feldnamen ohne Leerzeichen
+            cl = c.lower().replace('_', '').replace(' ', '')
+            if all(t.replace(' ', '').replace('-', '') in cl for t in teile):
                 return c
         return None
 
@@ -154,7 +218,7 @@ def haefen():
         for k in ('groesse', 'typ', 'lotse', 'schlepp', 'unlocode', 'gewaesser', 'schutz'):
             v = txt_(r, C[k])
             if v:
-                e[k] = v
+                e[k] = KURZ.get(v.strip().lower(), v)
         for k in ('kanal', 'anker', 'pier', 'laenge', 'tiefgang', 'tide', 'wpi'):
             v = num(r, C[k])
             if v is not None and v > 0:
@@ -386,8 +450,199 @@ def klima():
                     'sources': ['NOAA PSL NCEP/NCAR Reanalyse, Monatsmittel 1991–2020', 'NOAA NCEP GODAS, Monatsmittel 1991–2020']}, blobs)
 
 
+# ---------------------------------------------------------------- 7 + 10 · Wracks, Hindernisse, Lotsenpunkte
+def hindernisse():
+    pkt, riffe, lotsen = [], [], []
+    seen = set()
+    for la in range(-80, 90, 20):
+        for lo in range(-180, 180, 30):
+            bb = '%d,%d,%d,%d' % (la, lo, min(90, la + 20), lo + 30)
+            q = ('[out:json][timeout:800];('
+                 'node["seamark:type"~"^(wreck|rock|obstruction|pilot_boarding)$"](%s);'
+                 'way["natural"="reef"](%s);'
+                 ');out tags geom qt;') % (bb, bb)
+            j = overpass(q, 'hz_%d_%d' % (la, lo))
+            for e in j.get('elements', []):
+                k = (e['type'], e['id'])
+                if k in seen:
+                    continue
+                seen.add(k)
+                t = e.get('tags', {})
+                st = t.get('seamark:type', '')
+                if e['type'] == 'node':
+                    if st == 'pilot_boarding':
+                        lotsen.append([round(e['lat'], 5), round(e['lon'], 5), (t.get('seamark:name') or t.get('name') or '')[:40]])
+                        continue
+                    tiefe = t.get('seamark:%s:value_of_sounding' % st) or t.get('depth') or ''
+                    try:
+                        tiefe = round(float(str(tiefe).split(';')[0]), 1)
+                    except ValueError:
+                        tiefe = None
+                    kat = t.get('seamark:%s:category' % st) or t.get('seamark:%s:water_level' % st) or ''
+                    pkt.append([round(e['lat'], 5), round(e['lon'], 5), st[0], tiefe, kat[:20], (t.get('seamark:name') or t.get('name') or '')[:40]])
+                elif 'geometry' in e:
+                    g = [[round(p['lat'], 5), round(p['lon'], 5)] for p in e['geometry'] if p]
+                    if len(g) > 2:
+                        riffe.append(g[::max(1, len(g) // 200)])
+            log('Feld', bb, '–', len(pkt), 'Hindernisse,', len(riffe), 'Riffe,', len(lotsen), 'Lotsenpunkte')
+            time.sleep(5)
+    d = {'format': 'MSFH', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'quelle': 'OpenStreetMap-Mitwirkende (ODbL)',
+         'punkte': pkt, 'riffe': riffe, 'lotsen': lotsen}
+    with gzip.open(os.path.join(OUT, 'hindernisse_welt.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump(d, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(pkt), 'Wracks/Felsen/Hindernisse,', len(riffe), 'Riffe,', len(lotsen), 'Lotsenversetzpunkte')
+
+
+# ---------------------------------------------------------------- 8 · Wetter nach Datum (Tageswerte 2016–2025)
+def wetter_tage():
+    import netCDF4
+    jahre = list(range(2016, 2026))
+    blobs, index, pos = [], {}, 0
+    base = PSL + 'ncep.reanalysis.dailyavgs/surface/'
+    for y in jahre:
+        felder = {}
+        for var, nm in (('uwnd', 'u'), ('vwnd', 'v'), ('air', 't')):
+            p = lade(base + '%s.sig995.%d.nc' % (var, y), os.path.join(CACHE, '%s_%d.nc' % (var, y)), min_bytes=100_000)
+            if not p:
+                log('  Jahr', y, var, 'fehlt – übersprungen')
+                felder = None
+                break
+            ds = netCDF4.Dataset(p)
+            a = np.ma.filled(ds.variables[var][:].astype(np.float64), np.nan)
+            lat = np.array(ds.variables['lat'][:])
+            ds.close()
+            if lat[0] > lat[-1]:
+                a = a[:, ::-1, :]
+            if var == 'air' and np.nanmean(a) > 100:
+                a = a - 273.15
+            felder[nm] = a  # Tage x 73 x 144 (2,5°, Süd->Nord, Länge 0..357,5)
+        if not felder:
+            continue
+        index[str(y)] = {}
+        for nm, a in felder.items():
+            q = np.where(np.isfinite(a), np.round(a * 10), -32768).clip(-32768, 32767).astype('<i2')
+            gz = gzip.compress(q.tobytes(), 9)
+            index[str(y)][nm] = [pos, len(gz), int(a.shape[0])]
+            blobs.append(gz)
+            pos += len(gz)
+        log('Jahr', y, 'fertig,', round(pos / 1048576, 1), 'MB')
+    schreibe_paket(os.path.join(OUT, 'wetter_tage.dat'), 'MSFT',
+                   {'format': 'MSFT', 'name': 'Tageswetter 2016–2025', 'gitter': 'Tage x 73 Breiten (-90..90, Süd->Nord) x 144 Längen (0..357,5), 2,5°', 'skala': 10,
+                    'jahre': index, 'einheiten': {'u': 'm/s', 'v': 'm/s', 't': '°C'}, 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'sources': ['NOAA PSL NCEP/NCAR Reanalyse, Tagesmittel']}, blobs)
+
+
+# ---------------------------------------------------------------- 9 · Landmarken an den Revieren
+def landmarken():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from auszug import HAEFEN
+    pkt = sorted(set((round(a, 1), round(b, 1)) for a, b in HAEFEN))
+    out, seen = [], set()
+    for i, (la, lo) in enumerate(pkt):
+        r = 0.3
+        bb = '%.2f,%.2f,%.2f,%.2f' % (la - r, lo - r / max(0.3, math.cos(math.radians(la))), la + r, lo + r / max(0.3, math.cos(math.radians(la))))
+        q = ('[out:json][timeout:180];('
+             'nwr["man_made"~"^(lighthouse|tower|chimney|water_tower|windmill|crane|bridge|obelisk)$"]["name"](%s);'
+             'nwr["man_made"~"^(tower|chimney)$"]["height"](%s);'
+             'nwr["historic"~"^(castle|fort|monument|tower|city_gate)$"]["name"](%s);'
+             'nwr["building"~"^(cathedral|church|mosque|temple|basilica)$"]["name"](%s);'
+             'nwr["tourism"="attraction"]["name"]["wikidata"](%s);'
+             ');out center tags qt;') % (bb, bb, bb, bb, bb)
+        j = overpass(q, 'lm_%d' % i)
+        for e in j.get('elements', []):
+            k = (e['type'], e['id'])
+            if k in seen:
+                continue
+            seen.add(k)
+            t = e.get('tags', {})
+            c = e.get('center') or e
+            if 'lat' not in c:
+                continue
+            typ = t.get('man_made') or t.get('historic') or t.get('building') or t.get('tourism') or ''
+            try:
+                h = round(float(str(t.get('height', '')).replace('m', '').split(';')[0]))
+            except ValueError:
+                h = None
+            nm = t.get('name:de') or t.get('name') or ''
+            out.append([round(c['lat'], 5), round(c['lon'], 5), typ[:16], nm[:50], h, 1 if t.get('wikidata') else 0])
+        if i % 25 == 0:
+            log('Hafen', i, '/', len(pkt), '–', len(out), 'Landmarken')
+        time.sleep(2)
+    with gzip.open(os.path.join(OUT, 'landmarken.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump({'format': 'MSFM', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'quelle': 'OpenStreetMap-Mitwirkende (ODbL)', 'landmarken': out}, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(out), 'Landmarken')
+
+
+# ---------------------------------------------------------------- 11 · Zeitzonen und Feiertage
+def zeitzonen():
+    import shapely
+    from pyogrio.raw import read as ogr_read
+    from rasterio.features import rasterize
+    from rasterio.transform import from_bounds
+    rel = json.loads(urllib.request.urlopen(urllib.request.Request('https://api.github.com/repos/evansiroky/timezone-boundary-builder/releases/latest',
+                                                                    headers={'User-Agent': 'mein-schiff-welt/1.0'}), timeout=120).read())
+    url = [a['browser_download_url'] for a in rel['assets'] if a['name'] == 'timezones-with-oceans.shapefile.zip'][0]
+    z = lade(url, os.path.join(CACHE, 'tz.zip'), min_bytes=10_000_000)
+    with zipfile.ZipFile(z) as zf:
+        shp = [n for n in zf.namelist() if n.endswith('.shp')][0]
+    res = ogr_read('/vsizip/' + z + '/' + shp, read_geometry=True)
+    geoms = shapely.from_wkb(res[2])
+    felder = list(res[0]['fields'])
+    names = [str(x) for x in res[3][felder.index('tzid')]]
+    log(len(geoms), 'Zeitzonen, Release', rel.get('tag_name'))
+    Z = 20  # 0,05°
+    grid = rasterize([(g, i + 1) for i, g in enumerate(geoms)], out_shape=(180 * Z, 360 * Z), transform=from_bounds(-180, -90, 180, 90, 360 * Z, 180 * Z), fill=0, dtype='uint16')[::-1, :]
+    gz = gzip.compress(grid.astype('<u2').tobytes(), 9)
+    schreibe_paket(os.path.join(OUT, 'zeitzonen.dat'), 'MSFZ', {'format': 'MSFZ', 'zellen_pro_grad': Z, 'namen': [''] + names, 'raster': [0, len(gz)],
+                                                               'release': rel.get('tag_name'), 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                                                               'sources': ['timezone-boundary-builder (ODbL), OpenStreetMap']}, [gz])
+
+
+def feiertage():
+    import holidays
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from auszug import HAEFEN
+    # Länder der Häfen über den World Port Index (UN/LOCODE) bestimmen
+    rows = wpi_rows()
+    cols = list(rows[0].keys())
+    c_la = [c for c in cols if 'latitude' in c.lower()][0]
+    c_lo = [c for c in cols if 'longitude' in c.lower()][0]
+    c_un = [c for c in cols if 'locode' in c.lower() or 'unlo' in c.lower()][0]
+    W = []
+    for r in rows:
+        try:
+            un = (r[c_un] or '').strip()
+            if len(un) >= 2 and un[:2].isalpha():
+                W.append((float(r[c_la]), float(r[c_lo]), un[:2].upper()))
+        except ValueError:
+            pass
+    W = np.array([(a, b) for a, b, _ in W]), [c for _, _, c in W]
+    hp = []
+    for la, lo in sorted(set(HAEFEN)):
+        d = (W[0][:, 0] - la) ** 2 + ((W[0][:, 1] - lo) * math.cos(math.radians(la))) ** 2
+        i = int(np.argmin(d))
+        if d[i] < 0.5 ** 2:
+            hp.append([la, lo, W[1][i]])
+    laender = sorted(set(c for _, _, c in hp))
+    jahre = list(range(2026, 2036))
+    fe = {}
+    for cc in laender:
+        try:
+            try:
+                h = holidays.country_holidays(cc, years=jahre, language='de')
+            except Exception:
+                h = holidays.country_holidays(cc, years=jahre)
+            fe[cc] = {d.isoformat(): n for d, n in sorted(h.items())}
+        except Exception as e:
+            log('  keine Feiertage für', cc, e)
+    json.dump({'format': 'MSFF', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'quelle': 'Python-Paket holidays; Länder über NGA World Port Index',
+               'haefen': hp, 'feiertage': fe}, open(os.path.join(OUT, 'feiertage.json'), 'w', encoding='utf-8'), ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(hp), 'Hafenpunkte,', len(fe), 'Länder')
+
+
 if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(CACHE, exist_ok=True)
     was = sys.argv[1] if len(sys.argv) > 1 else ''
-    {'grundkarte': grundkarte, 'haefen': haefen, 'verkehr': verkehr, 'seezeichen': seezeichen, 'klima': klima}[was]()
+    {'grundkarte': grundkarte, 'haefen': haefen, 'verkehr': verkehr, 'seezeichen': seezeichen, 'klima': klima,
+     'hindernisse': hindernisse, 'wetter_tage': wetter_tage, 'landmarken': landmarken, 'zeitzonen': zeitzonen, 'feiertage': feiertage}[was]()
