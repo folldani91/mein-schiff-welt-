@@ -4,24 +4,51 @@ on:
   workflow_dispatch:
     inputs:
       paket:
-        description: 'Welches Weltpaket soll gebaut werden?'
+        description: 'Welches Weltpaket soll gebaut werden? (alle = alle Pakete gleichzeitig)'
         required: true
-        default: 'haefen'
+        default: 'alle'
         type: choice
         options:
+          - alle
           - grundkarte
+          - tiefen
+          - hoehen
           - haefen
           - verkehr
           - seezeichen
+          - hindernisse
+          - landmarken
           - klima
+          - wetter_tage
+          - zeitzonen
+          - feiertage
 
 permissions:
   contents: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      liste: ${{ steps.p.outputs.liste }}
+    steps:
+      - id: p
+        run: |
+          if [ "${{ inputs.paket }}" = "alle" ]; then
+            echo 'liste=["grundkarte","tiefen","hoehen","haefen","verkehr","seezeichen","hindernisse","landmarken","klima","wetter_tage","zeitzonen","feiertage"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'liste=["${{ inputs.paket }}"]' >> "$GITHUB_OUTPUT"
+          fi
+
   bauen:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        paket: ${{ fromJSON(needs.plan.outputs.liste) }}
     env:
       PYTHONUNBUFFERED: '1'
     steps:
@@ -39,29 +66,30 @@ jobs:
           python-version: '3.12'
 
       - name: Werkzeuge installieren
-        run: pip install numpy scipy shapely pyogrio rasterio netCDF4
+        run: pip install numpy scipy shapely pyogrio rasterio netCDF4 holidays
 
       - name: Zwischenstand vom letzten Lauf holen
         uses: actions/cache/restore@v4
         with:
           path: cache
-          key: weltdaten-${{ inputs.paket }}-${{ github.run_id }}
-          restore-keys: weltdaten-${{ inputs.paket }}-
+          key: weltdaten-${{ matrix.paket }}-${{ github.run_id }}
+          restore-keys: weltdaten-${{ matrix.paket }}-
 
-      - name: Paket bauen
-        run: python weltdaten.py ${{ inputs.paket }}
+      - name: Paket bauen (${{ matrix.paket }})
+        run: python weltdaten.py ${{ matrix.paket }}
 
       - name: Zwischenstand sichern (auch bei Abbruch)
         if: always()
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: cache
-          key: weltdaten-${{ inputs.paket }}-${{ github.run_id }}
+          key: weltdaten-${{ matrix.paket }}-${{ github.run_id }}
 
       - name: Paket als Download bereitstellen
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: weltdaten-${{ inputs.paket }}-${{ github.run_number }}
-          name: Weltdaten ${{ inputs.paket }} (Lauf ${{ github.run_number }})
+          tag_name: weltdaten-${{ matrix.paket }}-${{ github.run_number }}
+          name: Weltdaten ${{ matrix.paket }} (Lauf ${{ github.run_number }})
           body: Weltweites Zusatzpaket für TUI Cruises Kapitän. Die Datei in den Ordner regionen/ des Spiels legen.
           files: out/*
