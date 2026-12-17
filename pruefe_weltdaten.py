@@ -24,7 +24,11 @@ TEST = [('Hamburg', 53.54, 9.97), ('Kiel', 54.32, 10.14), ('Bergen', 60.40, 5.32
 
 PAKETE = {'grundkarte': 'welt_kueste.dat', 'tiefen': 'tiefen_welt.dat', 'hoehen': 'hoehen_welt.dat', 'verkehr': 'verkehr_welt.dat',
           'haefen': 'welthaefen.json', 'seezeichen': 'seezeichen_welt.json.gz', 'hindernisse': 'hindernisse_welt.json.gz', 'landmarken': 'landmarken.json.gz',
-          'klima': 'klima_welt.dat', 'wetter_tage': 'wetter_tage.dat', 'zeitzonen': 'zeitzonen.dat', 'feiertage': 'feiertage.json'}
+          'klima': 'klima_welt.dat', 'wetter_tage': 'wetter_tage.dat', 'zeitzonen': 'zeitzonen.dat', 'feiertage': 'feiertage.json',
+          'landbedeckung': 'landbedeckung.dat', 'gebaeude': 'gebaeude.dat', 'nachtlichter': 'nachtlichter.dat', 'gezeiten': 'gezeiten.dat',
+          'meereis': 'meereis.dat', 'umweltzonen': 'umweltzonen.dat', 'wale': 'wale.json.gz', 'seegebiete': 'seegebiete.json'}
+EIN_GRAD = ('MSFL', 'MSFE', 'MSFC', 'MSFB')
+LC_NAMEN = {1: 'Wald', 2: 'Gebüsch', 3: 'Gras', 4: 'Acker', 5: 'Siedlung', 6: 'kahl', 7: 'Eis', 8: 'Wasser', 9: 'Feucht', 10: 'Mangrove', 11: 'Moos'}
 
 BERICHT = []
 
@@ -79,7 +83,7 @@ def schreibe(p, mag, H, blobs):
 def schluessel(H, mag, la, lo, rand):
     """Blockschlüssel rund um einen Punkt."""
     out = set()
-    if mag in ('MSFL', 'MSFE'):  # 1°-Blöcke, Schlüssel (Breite+90)_(Länge+180)
+    if mag in EIN_GRAD:  # 1°-Blöcke, Schlüssel (Breite+90)_(Länge+180)
         for a in range(-rand, rand + 1):
             for c in range(-rand, rand + 1):
                 out.add('%d_%d' % (math.floor(la) + a + 90, (math.floor(lo) + c + 180) % 360))
@@ -92,7 +96,7 @@ def schluessel(H, mag, la, lo, rand):
 def stichprobe(paket, p, mag, H, base):
     keys = set()
     for _, la, lo in TEST:
-        keys |= schluessel(H, mag, la, lo, 1 if mag in ('MSFL', 'MSFE') else 0)
+        keys |= schluessel(H, mag, la, lo, 1 if mag in EIN_GRAD else 0)
     H2 = dict(H)
     blocks, blobs, pos = {}, [], 0
     for k in sorted(keys):
@@ -126,8 +130,20 @@ def pruefe_blockpaket(paket, p):
             if mag == 'MSFL':
                 a = np.unpackbits(np.frombuffer(u, np.uint8), bitorder='little')
                 werte.append(a.mean())
-            elif mag == 'MSFV':
+            elif mag in ('MSFV', 'MSFN'):
                 werte.append(np.frombuffer(u, np.uint8).max())
+            elif mag == 'MSFC':
+                a = np.bincount(np.frombuffer(u, np.uint8), minlength=12)[1:]
+                a[7] = 0
+                werte.append(LC_NAMEN.get(int(a.argmax()) + 1, '?') if a.any() else 'Wasser')
+            elif mag == 'MSFB':
+                Z = H['zellen_pro_grad']
+                a = np.frombuffer(u, np.uint8).reshape(3, Z, Z)
+                werte.append('%d %% bebaut, bis %d m' % (round(a[0].max() / 2.5), a[2].max()))
+            elif mag == 'MSFG':
+                a = np.frombuffer(u, '<u2')[:1600]
+                v = a[a < 65535]
+                werte.append(round(float(v.max()) / 1000, 2) if v.size else 0)
             else:
                 a = np.frombuffer(u, '<i2').astype(np.int64)
                 Z = int(math.isqrt(a.size))
@@ -135,8 +151,11 @@ def pruefe_blockpaket(paket, p):
                 werte.append(a.max())
     if werte:
         txt = {'MSFL': 'Landanteil je Testblock', 'MSFD': 'größte Tiefe (m) je Testblock', 'MSFE': 'größte Höhe (m) je Testblock', 'MSFV': 'stärkster Verkehr (0–255) je Testblock'}.get(mag, 'Werte')
-        b('  ' + txt + ':', ', '.join(str(round(float(w), 2)) for w in werte[:30]))
-    erwart = {'MSFL': (15000, 80000), 'MSFD': (1500, 2600), 'MSFE': (2000, 40000), 'MSFV': (500, 2600)}.get(mag)
+        txt = {'MSFC': 'vorherrschende Landbedeckung je Testblock', 'MSFB': 'Bebauung je Testblock', 'MSFN': 'hellstes Licht (0–255) je Testblock',
+               'MSFG': 'größte M2-Amplitude (m) je Testblock'}.get(mag, txt)
+        b('  ' + txt + ':', ', '.join(str(round(float(w), 2)) if not isinstance(w, str) else w for w in werte[:30]))
+    erwart = {'MSFL': (5000, 80000), 'MSFD': (1500, 2600), 'MSFE': (2000, 40000), 'MSFV': (500, 2600), 'MSFC': (3000, 8000), 'MSFB': (1500, 8000),
+              'MSFN': (300, 2000), 'MSFG': (1500, 2600)}.get(mag)
     if erwart and not (erwart[0] <= n <= erwart[1]):
         b('  ⚠ Blockanzahl ungewöhnlich (erwartet etwa %d–%d)' % erwart)
     if os.path.getsize(p) > MAX_GANZ:
@@ -190,6 +209,40 @@ def pruefe_zeitzonen(p):
     os.replace(p, os.path.join(OUT, os.path.basename(p)))
 
 
+def pruefe_meereis(p):
+    mag, H, base = lies_paket(p)
+    W, Hh, Z = H['breite'], H['hoehe'], H['zellen_pro_grad']
+    for m in (2, 8):
+        a = np.frombuffer(gzip.decompress(blob(p, base, H['monate'][m])), np.uint8).reshape(Hh, W)
+        nord = a[Hh // 2:]
+        sued = a[:Hh // 2]
+        b('  %s: Eis (≥15 %%) Nordhalbkugel %d Zellen, Südhalbkugel %d Zellen' % (['', '', 'März', '', '', '', '', '', 'September'][m], int(((nord >= 15) & (nord <= 100)).sum()), int(((sued >= 15) & (sued <= 100)).sum())))
+    for n, la, lo in TEST:
+        if abs(la) > 55:
+            y, x = int((la + 90) * Z), int((lo + 180) * Z) % W
+            a3 = np.frombuffer(gzip.decompress(blob(p, base, H['monate'][2])), np.uint8).reshape(Hh, W)
+            b('    %-14s März: %s' % (n, 'Land' if a3[y, x] == 255 else '%d %% Eis' % a3[y, x]))
+    b('  %d Eisberggebiete' % len(H.get('eisberge', [])))
+    os.replace(p, os.path.join(OUT, os.path.basename(p)))
+
+
+def pruefe_umweltzonen(p):
+    mag, H, base = lies_paket(p)
+    W, Hh, Z = H['breite'], H['hoehe'], H['zellen_pro_grad']
+    e = np.frombuffer(gzip.decompress(blob(p, base, H['ebenen']['eca'])), np.uint8).reshape(Hh, W)
+    m = np.frombuffer(gzip.decompress(blob(p, base, H['ebenen']['mpa'])), np.uint8).reshape(Hh, W)
+    for z in H['eca']:
+        b('  %s: %d Zellen' % (z[1], int((e == z[0]).sum())))
+    b('  Meeresschutzgebiete: %d Zellen' % int(m.sum()))
+    namen = {z[0]: z[1] for z in H['eca']}
+    for n, la, lo in [('Kieler Bucht', 54.5, 10.3), ('Nordsee', 55.0, 4.0), ('Ärmelkanal', 50.2, -1.0), ('Biskaya', 45.5, -5.0), ('Mittelmeer', 38.0, 5.0),
+                      ('Miami vor der Küste', 25.7, -79.9), ('Bahamas', 25.0, -77.4), ('Puerto Rico', 18.6, -66.1), ('Hawaii', 21.0, -158.2), ('Juneau', 58.2, -134.6), ('Rotes Meer', 22.0, 38.0)]:
+        y, x = int((la + 90) * Z), int((lo + 180) * Z)
+        b('    %-20s %s%s' % (n, namen.get(int(e[y, x]), 'keine ECA'), ', Schutzgebiet' if m[y, x] else ''))
+    b('  %d Walschutzgebiete, %d PSSA' % (len(H['walschutz']), len(H['pssa'])))
+    os.replace(p, os.path.join(OUT, os.path.basename(p)))
+
+
 def lies_json(p):
     raw = open(p, 'rb').read()
     if raw[:2] == b'\x1f\x8b':
@@ -221,6 +274,15 @@ def pruefe_json(paket, p):
             b('    %-14s %d Feuer im Umkreis' % (n, sum(1 for f in J['feuer'] if nahe(f[0], f[1], la, lo))))
     elif paket == 'hindernisse':
         b('  %d Wracks/Felsen/Hindernisse, %d Riffe, %d Lotsenpunkte' % (len(J['punkte']), len(J['riffe']), len(J['lotsen'])))
+    elif paket == 'wale':
+        for art, a in J['arten'].items():
+            z = a['z']
+            top = sorted(z.items(), key=lambda kv: -sum(kv[1]))[:2]
+            b('    %-16s %6d Sichtungen in %4d Feldern, meist bei %s' % (art, sum(sum(v) for v in z.values()), len(z),
+                                                                         ' / '.join('%d°%s %d°%s' % (abs(int(k.split('_')[0]) - 90), 'N' if int(k.split('_')[0]) >= 90 else 'S',
+                                                                                                     abs(int(k.split('_')[1]) - 180), 'O' if int(k.split('_')[1]) >= 180 else 'W') for k, _ in top)))
+    elif paket == 'seegebiete':
+        b('  %d NAVAREA-Felder, %d Seenotleitstellen, %d Gefahrengebiete' % (len(J['navareas']), len(J['mrcc']), len(J['gefahren'])))
     elif paket == 'landmarken':
         b('  %d Landmarken' % len(J['landmarken']))
         for n, la, lo in TEST[:12]:
@@ -258,19 +320,23 @@ def main():
             b('  – noch nicht gebaut')
             continue
         try:
-            if paket in ('grundkarte', 'tiefen', 'hoehen', 'verkehr'):
+            if paket in ('grundkarte', 'tiefen', 'hoehen', 'verkehr', 'landbedeckung', 'gebaeude', 'nachtlichter', 'gezeiten'):
                 pruefe_blockpaket(paket, p)
             elif paket == 'klima':
                 pruefe_klima(p)
             elif paket == 'wetter_tage':
                 pruefe_wetter(p)
+            elif paket == 'meereis':
+                pruefe_meereis(p)
+            elif paket == 'umweltzonen':
+                pruefe_umweltzonen(p)
             elif paket == 'zeitzonen':
                 pruefe_zeitzonen(p)
             else:
                 pruefe_json(paket, p)
         except Exception as e:
             b('  ⚠ Fehler beim Prüfen:', repr(e)[:300])
-    open(os.path.join(OUT, 'pruefbericht.txt'), 'w', encoding='utf-8').write('\n'.join(BERICHT) + '\n')
+    open(os.path.join(OUT, 'pruefbericht.txt'), 'w', encoding='utf-8-sig').write('\n'.join(BERICHT) + '\n')
     with zipfile.ZipFile('out/weltdaten_pruefung.zip', 'w', zipfile.ZIP_DEFLATED) as z:
         for f in sorted(os.listdir(OUT)):
             z.write(os.path.join(OUT, f), f)

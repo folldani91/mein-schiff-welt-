@@ -13,6 +13,14 @@ Weltdaten für TUI Cruises Kapitän – baut weltweite Zusatzpakete für den Ord
   python weltdaten.py feiertage    -> out/feiertage.json       Feiertage 2026–2035 der Hafenländer
   python weltdaten.py tiefen       -> out/tiefen_welt.dat      Wassertiefen weltweit (ETOPO 2022 / GEBCO, 1 Bogenminute)
   python weltdaten.py hoehen       -> out/hoehen_welt.dat      Küstenhöhen zwischen den Regionen (Copernicus DEM GLO-90, ≈ 460 m)
+  python weltdaten.py landbedeckung -> out/landbedeckung.dat   Wald, Wiese, Acker, Siedlung, Fels, Schnee … an allen Küsten (ESA WorldCover)
+  python weltdaten.py gebaeude     -> out/gebaeude.dat         Bebauungsdichte und Gebäudehöhen an den Küsten (GHSL)
+  python weltdaten.py nachtlichter -> out/nachtlichter.dat     Lichter der Städte und Häfen bei Nacht (NASA Black Marble)
+  python weltdaten.py gezeiten     -> out/gezeiten.dat         Ebbe und Flut weltweit, 8 Partialtiden (EOT20)
+  python weltdaten.py meereis      -> out/meereis.dat          Meereis je Monat und Eisberggebiete (NOAA OISST)
+  python weltdaten.py umweltzonen  -> out/umweltzonen.dat      ECA-Zonen, Meeresschutzgebiete, Walschutzgebiete, PSSA
+  python weltdaten.py wale         -> out/wale.json.gz         Walsichtungen je Art, Gebiet und Monat (OBIS)
+  python weltdaten.py seegebiete   -> out/seegebiete.json      NAVAREA, Seenotleitstellen, GMDSS-Seegebiete, Gefahrengebiete
 
 Gemeinsames Paketformat (.dat):  4 Zeichen Kennung | uint32 Version | uint32 Kopflänge | JSON-Kopf | gzip-Blöcke
 """
@@ -846,9 +854,805 @@ def hoehen():
                     'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['Copernicus DEM GLO-90 (ESA / Copernicus-Programm)']}, blobs)
 
 
+# ================================================================ 13–20 · Weitere Weltpakete
+def kuesten_bloecke():
+    """Alle 1°-Blöcke, die eine Küstenlinie enthalten (aus den OSM-Landpolygonen, Ergebnis wird gespeichert)."""
+    ziel = os.path.join(CACHE, 'kuesten_bloecke.json')
+    if os.path.exists(ziel):
+        return [tuple(x) for x in json.load(open(ziel))]
+    import shapely
+    from pyogrio.raw import read as ogr_read
+    from rasterio.features import rasterize
+    from rasterio.transform import from_bounds
+    z = lade('https://osmdata.openstreetmap.de/download/land-polygons-split-4326.zip', os.path.join(CACHE, 'land-polygons-split-4326.zip'), min_bytes=100_000_000)
+    if not z:
+        sys.exit('Land-Polygone nicht ladbar')
+    with zipfile.ZipFile(z) as zf:
+        shp = [n for n in zf.namelist() if n.endswith('.shp')][0]
+    log('Lese Land-Polygone …')
+    geoms = shapely.from_wkb(ogr_read('/vsizip/' + z + '/' + shp, read_geometry=True)[2])
+    tree = shapely.STRtree(geoms)
+    out = []
+    for la in range(-60, 84):
+        for lo in range(-180, 180):
+            ids = tree.query(shapely.box(lo, la, lo + 1, la + 1), predicate='intersects')
+            if len(ids) == 0:
+                continue
+            m = rasterize([(geoms[i], 1) for i in ids], out_shape=(32, 32), transform=from_bounds(lo, la, lo + 1, la + 1, 32, 32), fill=0, dtype='uint8')
+            if 0 < m.sum() < 1024:
+                out.append((la, lo))
+    json.dump(out, open(ziel, 'w'))
+    log(len(out), 'Küstenblöcke')
+    return out
+
+
+def gdal_netz():
+    os.environ.setdefault('GDAL_DISABLE_READDIR_ON_OPEN', 'EMPTY_DIR')
+    os.environ.setdefault('CPL_VSIL_CURL_ALLOWED_EXTENSIONS', '.tif,.zip')
+    os.environ.setdefault('GDAL_HTTP_MAX_RETRY', '4')
+    os.environ.setdefault('GDAL_HTTP_RETRY_DELAY', '2')
+    os.environ.setdefault('VSI_CACHE', 'TRUE')
+
+
+def bk(la, lo):
+    return '%d_%d' % (la + 90, lo + 180)
+
+
+# ---------------------------------------------------------------- 13 · Landbedeckung (ESA WorldCover)
+LC_KLASSEN = {10: 1, 20: 2, 30: 3, 40: 4, 50: 5, 60: 6, 70: 7, 80: 8, 90: 9, 95: 10, 100: 11}
+
+
+def lc_umkodieren(a):
+    lut = np.zeros(256, np.uint8)
+    for k, v in LC_KLASSEN.items():
+        lut[k] = v
+    return lut[a]
+
+
+def landbedeckung():
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.windows import from_bounds as win_bounds
+    from concurrent.futures import ThreadPoolExecutor
+    gdal_netz()
+    Z = 240  # ≈ 460 m, passend zu den Küstenhöhen
+    bl = kuesten_bloecke()
+    kach = {}
+    for la, lo in bl:
+        kach.setdefault((la // 3 * 3, lo // 3 * 3), []).append((la, lo))
+    zw = os.path.join(CACHE, 'lc')
+    os.makedirs(zw, exist_ok=True)
+    log(len(bl), 'Küstenblöcke in', len(kach), 'WorldCover-Kacheln')
+
+    def url(la, lo, v):
+        n = '%s%02d%s%03d' % ('N' if la >= 0 else 'S', abs(la), 'E' if lo >= 0 else 'W', abs(lo))
+        if v == 0:
+            return '/vsicurl/https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/ESA_WorldCover_10m_2021_v200_%s_Map.tif' % n
+        return '/vsicurl/https://esa-worldcover.s3.eu-central-1.amazonaws.com/v100/2020/map/ESA_WorldCover_10m_2020_v100_%s_Map.tif' % n
+
+    def eine(item):
+        (tla, tlo), bloecke = item
+        fehlt = [b for b in bloecke if not os.path.exists(os.path.join(zw, bk(*b) + '.bin'))]
+        if not fehlt:
+            return 0
+        for v in (0, 1):
+            for versuch in range(3):
+                try:
+                    with rasterio.open(url(tla, tlo, v)) as ds:
+                        for la, lo in fehlt:
+                            a = ds.read(1, window=win_bounds(lo, la, lo + 1, la + 1, ds.transform), out_shape=(Z, Z), resampling=Resampling.mode)
+                            q = lc_umkodieren(a)[::-1, :]  # Süd -> Nord
+                            open(os.path.join(zw, bk(la, lo) + '.bin'), 'wb').write(np.ascontiguousarray(q).tobytes())
+                    return len(fehlt)
+                except Exception as e:
+                    s = str(e)
+                    if '404' in s or 'not recognized' in s or 'does not exist' in s or 'No such file' in s:
+                        break
+                    time.sleep(3 * (versuch + 1))
+        for la, lo in fehlt:  # keine Kachel (offenes Meer / außerhalb der Abdeckung)
+            open(os.path.join(zw, bk(la, lo) + '.bin'), 'wb').write(b'')
+        return 0
+    with ThreadPoolExecutor(12) as ex:
+        for k, n in enumerate(ex.map(eine, sorted(kach.items()))):
+            if k % 100 == 0:
+                log(k, '/', len(kach), 'Kacheln')
+            if time.time() - T0 > 5.1 * 3600:
+                sys.exit('Zeitlimit erreicht – Zwischenstand gesichert, bitte „landbedeckung“ erneut starten')
+    index, blobs, pos = {}, [], 0
+    for la, lo in sorted(bl):
+        p = os.path.join(zw, bk(la, lo) + '.bin')
+        u = open(p, 'rb').read() if os.path.exists(p) else b''
+        if len(u) != Z * Z:
+            continue
+        a = np.frombuffer(u, np.uint8)
+        if not a.any() or (a == 8).all():
+            continue
+        gz = gzip.compress(u, 9)
+        index[bk(la, lo)] = [pos, len(gz)]
+        blobs.append(gz)
+        pos += len(gz)
+    schreibe_paket(os.path.join(OUT, 'landbedeckung.dat'), 'MSFC',
+                   {'format': 'MSFC', 'name': 'Landbedeckung an den Küsten', 'zellen_pro_grad': Z, 'blocks': index,
+                    'klassen': {'1': 'Wald', '2': 'Gebüsch', '3': 'Grasland', '4': 'Acker', '5': 'Siedlung', '6': 'Fels/Sand/kahl', '7': 'Schnee/Eis',
+                                '8': 'Wasser', '9': 'Feuchtgebiet', '10': 'Mangroven', '11': 'Moos/Flechten'},
+                    'skala': 'uint8 Klasse je Zelle, Zeilen Süd->Nord', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'sources': ['ESA WorldCover 10 m 2021 v200 (© ESA WorldCover project, CC BY 4.0)']}, blobs)
+
+
+# ---------------------------------------------------------------- 14 · Gebäudehöhen (GHSL)
+GHSL = 'https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL/'
+
+
+def ghsl_datei(art, res):
+    if art == 'S':
+        n = 'GHS_BUILT_S_E2020_GLOBE_R2023A_4326_%s_V1_0' % res
+        u = GHSL + 'GHS_BUILT_S_GLOBE_R2023A/GHS_BUILT_S_E2020_GLOBE_R2023A_4326_%s/V1-0/%s.zip' % (res, n)
+    else:
+        n = 'GHS_BUILT_H_AGBH_E2018_GLOBE_R2023A_4326_%s_V1_0' % res
+        u = GHSL + 'GHS_BUILT_H_GLOBE_R2023A/GHS_BUILT_H_AGBH_E2018_GLOBE_R2023A_4326_%s/V1-0/%s.zip' % (res, n)
+    if os.path.exists(os.path.join(CACHE, n + '.tif')):
+        return os.path.join(CACHE, n + '.tif')
+    z = lade(u, os.path.join(CACHE, n + '.zip'), min_bytes=1_000_000)
+    if not z:
+        return None
+    ziel = os.path.join(CACHE, n + '.tif')
+    if not os.path.exists(ziel):
+        with zipfile.ZipFile(z) as zf:
+            tif = [x for x in zf.namelist() if x.lower().endswith('.tif')][0]
+            log('Entpacke', tif)
+            with zf.open(tif) as s, open(ziel + '.teil', 'wb') as d:
+                while True:
+                    b = s.read(1 << 24)
+                    if not b:
+                        break
+                    d.write(b)
+        os.replace(ziel + '.teil', ziel)
+        os.remove(z)  # Platz sparen
+    return ziel
+
+
+def gebaeude_aggregat(S, H, f, flaeche):
+    """S: bebaute Fläche m² je Feinzelle, H: mittlere Gebäudehöhe m je Feinzelle, f: Faktor fein->grob, flaeche: Zellfläche m² (Vektor je Zeile)."""
+    S = np.nan_to_num(np.maximum(S, 0))
+    H = np.nan_to_num(np.maximum(H, 0))
+    n = S.shape[0] // f
+    Sb = S.reshape(n, f, -1, f)
+    Hb = H.reshape(n, f, -1, f)
+    sS = Sb.sum(axis=(1, 3))
+    fl = flaeche.reshape(n, f).sum(axis=1)[:, None] * f
+    anteil = np.clip(sS / np.maximum(fl, 1), 0, 1)
+    hm = (Sb * Hb).sum(axis=(1, 3)) / np.maximum(sS, 1e-6)
+    hx = np.where(Sb > 0, Hb, 0).max(axis=(1, 3))
+    return (np.round(anteil * 250).astype(np.uint8), np.clip(np.round(hm * 2), 0, 255).astype(np.uint8), np.clip(np.round(hx), 0, 255).astype(np.uint8))
+
+
+def gebaeude():
+    import rasterio
+    from rasterio.windows import from_bounds as win_bounds
+    Z = 120  # ≈ 900 m
+    bl = kuesten_bloecke()
+    res = '3ss'
+    pS, pH = ghsl_datei('S', res), ghsl_datei('H', res)
+    if not (pS and pH):
+        res = '30ss'
+        pS, pH = ghsl_datei('S', res), ghsl_datei('H', res)
+    if not (pS and pH):
+        sys.exit('GHSL-Daten nicht ladbar')
+    F = 1200 if res == '3ss' else 120
+    f = F // Z
+    zw = os.path.join(CACHE, 'geb')
+    os.makedirs(zw, exist_ok=True)
+    log('GHSL', res, '–', len(bl), 'Küstenblöcke')
+    with rasterio.open(pS) as dS, rasterio.open(pH) as dH:
+        hs = None
+        for k, (la, lo) in enumerate(sorted(bl)):
+            p = os.path.join(zw, bk(la, lo) + '.bin')
+            if os.path.exists(p):
+                continue
+            if time.time() - T0 > 5.1 * 3600:
+                sys.exit('Zeitlimit erreicht – Zwischenstand gesichert, bitte „gebaeude“ erneut starten')
+            S = dS.read(1, window=win_bounds(lo, la, lo + 1, la + 1, dS.transform), out_shape=(F, F), boundless=True, fill_value=0).astype(np.float64)[::-1, :]
+            if not (S > 0).any():
+                open(p, 'wb').write(b'')
+                continue
+            H = dH.read(1, window=win_bounds(lo, la, lo + 1, la + 1, dH.transform), out_shape=(F, F), boundless=True, fill_value=0).astype(np.float64)[::-1, :]
+            if hs is None:  # Einheit prüfen (m oder dm)
+                v = H[H > 0]
+                hs = 0.1 if v.size and np.percentile(v, 99) > 300 else 1.0
+                log('Höhen-Einheit:', 'Dezimeter' if hs == 0.1 else 'Meter')
+            lat = la + (np.arange(F) + 0.5) / F
+            fl = (111320.0 / F) ** 2 * np.cos(np.radians(lat))
+            a, hm, hx = gebaeude_aggregat(S, H * hs, f, fl)
+            open(p, 'wb').write(a.tobytes() + hm.tobytes() + hx.tobytes())
+            if k % 200 == 0:
+                log(k, '/', len(bl), 'Blöcke')
+    index, blobs, pos = {}, [], 0
+    for la, lo in sorted(bl):
+        p = os.path.join(zw, bk(la, lo) + '.bin')
+        u = open(p, 'rb').read() if os.path.exists(p) else b''
+        if len(u) != 3 * Z * Z or not any(u[:Z * Z]):
+            continue
+        gz = gzip.compress(u, 9)
+        index[bk(la, lo)] = [pos, len(gz)]
+        blobs.append(gz)
+        pos += len(gz)
+    schreibe_paket(os.path.join(OUT, 'gebaeude.dat'), 'MSFB',
+                   {'format': 'MSFB', 'name': 'Bebauung und Gebäudehöhen an den Küsten', 'zellen_pro_grad': Z, 'blocks': index, 'aufloesung_quelle': res,
+                    'skala': '3 Ebenen uint8 je Zelle (Zeilen Süd->Nord): Bebauungsanteil (250 = 100 %), mittlere Höhe (0,5 m), größte Höhe (1 m)',
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'sources': ['GHSL – Global Human Settlement Layer R2023A, GHS-BUILT-S und GHS-BUILT-H (© Europäische Union, JRC, CC BY 4.0)']}, blobs)
+
+
+# ---------------------------------------------------------------- 15 · Nachtlichter (NASA Black Marble)
+NACHT_URLS = ['https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
+              'https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_geo.tif',
+              'https://eoimages.gsfc.nasa.gov/images/imagerecords/79000/79765/dnb_land_ocean_ice.2012.13500x6750_geo.tif']
+
+
+def nacht_bloecke(a, Z, B):
+    """a: (180*Z) x (360*Z) uint8, Zeilen Süd->Nord -> {r_c: bytes}"""
+    N = B * Z
+    out = {}
+    for r in range(180 // B):
+        for c in range(360 // B):
+            q = a[r * N:(r + 1) * N, c * N:(c + 1) * N]
+            if q.max() >= 6:
+                out['%d_%d' % (r, c)] = np.ascontiguousarray(q).tobytes()
+    return out
+
+
+def nachtlichter():
+    import rasterio
+    from rasterio.enums import Resampling
+    Z, B = 40, 5
+    a = None
+    for u in NACHT_URLS:
+        p = lade(u, os.path.join(CACHE, os.path.basename(u)), min_bytes=5_000_000, kopf=BROWSER)
+        if not p:
+            continue
+        try:
+            with rasterio.open(p) as ds:
+                if ds.count == 1:
+                    g = ds.read(1, out_shape=(180 * Z, 360 * Z), resampling=Resampling.bilinear).astype(np.float32)
+                else:
+                    g = np.zeros((180 * Z, 360 * Z), np.float32)
+                    for i, w in ((1, 0.3), (2, 0.59), (3, 0.11)):
+                        g += w * ds.read(i, out_shape=(180 * Z, 360 * Z), resampling=Resampling.bilinear).astype(np.float32)
+            a = g[::-1, :]
+            log('Quelle:', os.path.basename(u))
+            break
+        except Exception as e:
+            log('  nicht lesbar:', e)
+    if a is None:
+        sys.exit('Nachtlichter nicht ladbar')
+    # dunklen Grund (Land/Meer im Bild) abziehen, nur echtes Licht behalten
+    grund = np.percentile(a, 60)
+    a = np.clip((a - grund - 4) * 1.15, 0, 255).astype(np.uint8)
+    bl = nacht_bloecke(a, Z, B)
+    index, blobs, pos = {}, [], 0
+    for k in sorted(bl):
+        gz = gzip.compress(bl[k], 9)
+        index[k] = [pos, len(gz)]
+        blobs.append(gz)
+        pos += len(gz)
+    schreibe_paket(os.path.join(OUT, 'nachtlichter.dat'), 'MSFN',
+                   {'format': 'MSFN', 'name': 'Nachtlichter weltweit', 'zellen_pro_grad': Z, 'block': B, 'blocks': index, 'skala': 'Helligkeit 0–255, Zeilen Süd->Nord',
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['NASA Earth Observatory – Black Marble (VIIRS Day/Night Band)']}, blobs)
+
+
+# ---------------------------------------------------------------- 16 · Gezeiten (EOT20)
+GEZ_KONST = ['M2', 'S2', 'N2', 'K2', 'K1', 'O1', 'P1', 'Q1']
+EOT20_URLS = ['https://www.seanoe.org/data/00683/79489/data/85762.zip']
+
+
+def eot20_zip():
+    for u in EOT20_URLS:
+        z = lade(u, os.path.join(CACHE, 'eot20.zip'), min_bytes=50_000_000, kopf=BROWSER)
+        if z:
+            return z
+    # Fallback: Datenseite nach Zip-Links durchsuchen
+    try:
+        html = urllib.request.urlopen(urllib.request.Request('https://www.seanoe.org/data/00683/79489/', headers=BROWSER), timeout=120).read().decode('utf-8', 'replace')
+        import re
+        for l in sorted(set(re.findall(r'https?://www\.seanoe\.org/data/00683/79489/data/\d+\.zip', html))):
+            z = lade(l, os.path.join(CACHE, 'eot20_' + l.rsplit('/', 1)[-1]), min_bytes=50_000_000, kopf=BROWSER)
+            if z:
+                with zipfile.ZipFile(z) as zf:
+                    if any('ocean' in n.lower() and n.lower().endswith('.nc') for n in zf.namelist()):
+                        return z
+    except Exception as e:
+        log('  SEANOE-Seite:', e)
+    return None
+
+
+def gez_raster(amp, pha, lat, lon, Z):
+    """EOT-Gitter (Amplitude cm, Phase °) -> Knoten (180*Z+1) x (360*Z+1), Süd->Nord, -180..180, Amplitude mm uint16 (65535 = Land), Phase uint16."""
+    lon2 = np.where(lon >= 180, lon - 360, lon)
+    o = np.argsort(lon2, kind='stable')
+    lon2, amp, pha = lon2[o], amp[:, o], pha[:, o]
+    if lat[0] > lat[-1]:
+        lat, amp, pha = lat[::-1], amp[::-1], pha[::-1]
+    gy = -90 + np.arange(180 * Z + 1) / Z
+    gx = -180 + np.arange(360 * Z + 1) / Z
+    iy = np.clip(np.searchsorted(lat, gy - 1e-9), 0, len(lat) - 1)
+    iy2 = np.clip(iy - 1, 0, len(lat) - 1)
+    iy = np.where(np.abs(lat[iy2] - gy) < np.abs(lat[iy] - gy), iy2, iy)
+    gxw = ((gx + 180) % 360) - 180
+    ix = np.clip(np.searchsorted(lon2, gxw - 1e-9), 0, len(lon2) - 1)
+    ix2 = np.clip(ix - 1, 0, len(lon2) - 1)
+    ix = np.where(np.abs(lon2[ix2] - gxw) < np.abs(lon2[ix] - gxw), ix2, ix)
+    A = amp[np.ix_(iy, ix)]
+    P = pha[np.ix_(iy, ix)]
+    ok = np.isfinite(A) & np.isfinite(P)
+    Am = np.where(ok, np.clip(np.round(A * 10), 0, 65000), 65535).astype(np.uint16)
+    Pm = np.where(ok, np.round((P % 360) / 360 * 65536) % 65536, 0).astype(np.uint16)
+    return Am, Pm
+
+
+def gezeiten():
+    import netCDF4
+    Z, B = 8, 5  # 0,125° = Originalauflösung EOT20
+    z = eot20_zip()
+    if not z:
+        sys.exit('EOT20-Gezeitenmodell nicht ladbar (SEANOE)')
+    import re
+    with zipfile.ZipFile(z) as zf:
+        namen = [n for n in zf.namelist() if n.lower().endswith('.nc') and 'ocean' in n.lower()]
+        F = {}
+        for k in GEZ_KONST:
+            m = [n for n in namen if re.search(r'(^|/)%s_' % k, n, re.I)]
+            if not m:
+                sys.exit('Gezeitenkonstante %s fehlt im EOT20-Archiv' % k)
+            ziel = os.path.join(CACHE, 'eot_' + k + '.nc')
+            if not os.path.exists(ziel):
+                with zf.open(m[0]) as s, open(ziel, 'wb') as d:
+                    while True:
+                        b = s.read(1 << 22)
+                        if not b:
+                            break
+                        d.write(b)
+            F[k] = ziel
+    gitter = {}
+    for k in GEZ_KONST:
+        ds = netCDF4.Dataset(F[k])
+        V = ds.variables
+        va = [n for n in V if 'amp' in n.lower() and V[n].ndim == 2][0]
+        vp = [n for n in V if 'pha' in n.lower() and V[n].ndim == 2][0]
+        vla = [n for n in V if n.lower() in ('lat', 'latitude', 'y')][0]
+        vlo = [n for n in V if n.lower() in ('lon', 'longitude', 'x')][0]
+        amp = np.ma.filled(V[va][:].astype(np.float64), np.nan)
+        pha = np.ma.filled(V[vp][:].astype(np.float64), np.nan)
+        lat = np.array(V[vla][:], np.float64)
+        lon = np.array(V[vlo][:], np.float64)
+        einheit = (getattr(V[va], 'units', '') or '').lower()
+        ds.close()
+        if amp.shape != (len(lat), len(lon)):
+            amp, pha = amp.T, pha.T
+        if einheit.startswith('m') and not einheit.startswith('mm'):
+            amp = amp * 100
+        elif einheit.startswith('mm'):
+            amp = amp / 10
+        amp[amp > 1e5] = np.nan
+        gitter[k] = gez_raster(amp, pha, lat, lon, Z)
+        log(k, 'größte Amplitude', round(float(np.nanmax(amp)), 1), 'cm')
+    N = B * Z
+    index, blobs, pos = {}, [], 0
+    for r in range(180 // B):
+        for c in range(360 // B):
+            A0 = gitter['M2'][0][r * N:r * N + N, c * N:c * N + N]
+            if (A0 == 65535).all():
+                continue
+            teile = []
+            for k in GEZ_KONST:
+                A, P = gitter[k]
+                teile.append(np.ascontiguousarray(A[r * N:r * N + N, c * N:c * N + N]).astype('<u2').tobytes())
+                teile.append(np.ascontiguousarray(P[r * N:r * N + N, c * N:c * N + N]).astype('<u2').tobytes())
+            gz = gzip.compress(b''.join(teile), 9)
+            index['%d_%d' % (r, c)] = [pos, len(gz)]
+            blobs.append(gz)
+            pos += len(gz)
+    schreibe_paket(os.path.join(OUT, 'gezeiten.dat'), 'MSFG',
+                   {'format': 'MSFG', 'name': 'Gezeiten weltweit (harmonische Konstanten)', 'zellen_pro_grad': Z, 'block': B, 'blocks': index, 'konstanten': GEZ_KONST,
+                    'skala': 'je Konstante 2 Ebenen uint16 (40x40 Knoten, Süd->Nord): Amplitude mm (65535 = Land), Greenwich-Phase (65536 = 360°)',
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['EOT20 – Empirisches Ozeangezeitenmodell (DGFI-TUM, SEANOE, CC BY 4.0)']}, blobs)
+
+
+# ---------------------------------------------------------------- 17 · Meereis (NOAA OISST)
+EISBERGE = [  # Gebiete mit Eisbergen: Name, Süd, West, Nord, Ost, Monate
+    ['Grand Banks / Iceberg Alley', 41.0, -54.0, 52.5, -46.0, [3, 4, 5, 6, 7]],
+    ['Labradorküste', 52.5, -61.0, 60.0, -52.0, [3, 4, 5, 6, 7, 8]],
+    ['Diskobucht / Ilulissat', 68.5, -55.5, 70.5, -50.0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]],
+    ['Westgrönland / Davisstraße', 60.0, -60.0, 68.5, -48.0, [4, 5, 6, 7, 8, 9]],
+    ['Südgrönland / Kap Farvel', 59.0, -48.0, 61.5, -42.0, [3, 4, 5, 6, 7, 8]],
+    ['Scoresbysund / Ostgrönland', 68.0, -28.0, 72.0, -20.0, [6, 7, 8, 9]],
+    ['Spitzbergen Gletscherfronten', 76.5, 10.0, 80.5, 28.0, [6, 7, 8, 9]],
+    ['Antarktische Halbinsel', -66.5, -66.0, -61.0, -54.0, [11, 12, 1, 2, 3]],
+    ['Südgeorgien', -56.0, -40.0, -53.0, -34.0, [10, 11, 12, 1, 2, 3, 4]],
+    ['Alaska – Gletscherbuchten (Glacier Bay, Hubbard)', 58.3, -140.0, 60.3, -135.5, [5, 6, 7, 8, 9]],
+]
+
+
+def meereis():
+    import netCDF4
+    url_ltm = PSL + 'noaa.oisst.v2.highres/icec.mon.ltm.1991-2020.nc'
+    url_mon = PSL + 'noaa.oisst.v2.highres/icec.mon.mean.nc'
+    p = lade(url_ltm, os.path.join(CACHE, 'icec_ltm.nc'), min_bytes=100_000)
+    quelle = 'NOAA OISST v2.1 Meereiskonzentration, Monatsmittel 1991–2020'
+    ds = None
+    if p:
+        ds = netCDF4.Dataset(p)
+        a = np.ma.filled(ds.variables['icec'][:].astype(np.float32), np.nan)
+    else:
+        p = lade(url_mon, os.path.join(CACHE, 'icec_mon.nc'), min_bytes=1_000_000)
+        if not p:
+            sys.exit('Meereisdaten nicht ladbar')
+        ds = netCDF4.Dataset(p)
+        v = ds.variables['icec']
+        n = v.shape[0]
+        a = np.zeros((12,) + v.shape[1:], np.float32)
+        cnt = np.zeros(12)
+        for i in range(max(0, n - 120), n):  # letzte 10 Jahre
+            s = np.ma.filled(v[i].astype(np.float32), np.nan)
+            a[i % 12] += np.nan_to_num(s)
+            cnt[i % 12] += 1
+        a /= np.maximum(cnt, 1)[:, None, None]
+        land = ~np.isfinite(np.ma.filled(v[n - 1].astype(np.float32), np.nan))
+        a[:, land] = np.nan
+        quelle = 'NOAA OISST v2.1 Meereiskonzentration, Mittel der letzten 10 Jahre'
+    lat = np.array(ds.variables['lat'][:], np.float64)
+    lon = np.array(ds.variables['lon'][:], np.float64)
+    ds.close()
+    if np.nanmax(a) > 1.5:
+        a = a / 100.0
+    if lat[0] > lat[-1]:
+        a = a[:, ::-1]
+    lon2 = np.where(lon >= 180, lon - 360, lon)
+    a = a[:, :, np.argsort(lon2)]
+    blobs, monate, pos = [], [], 0
+    for m in range(12):
+        q = np.where(np.isfinite(a[m]), np.clip(np.round(a[m] * 100), 0, 100), 255).astype(np.uint8)
+        gz = gzip.compress(q.tobytes(), 9)
+        monate.append([pos, len(gz)])
+        blobs.append(gz)
+        pos += len(gz)
+        log('Monat', m + 1, '– Eisflächen-Zellen:', int(((q > 15) & (q <= 100)).sum()))
+    schreibe_paket(os.path.join(OUT, 'meereis.dat'), 'MSFI',
+                   {'format': 'MSFI', 'name': 'Meereis nach Monat', 'zellen_pro_grad': 4, 'breite': a.shape[2], 'hoehe': a.shape[1], 'monate': monate,
+                    'skala': 'uint8 Eisbedeckung % (255 = Land), Zeilen Süd->Nord, Längen -180..180', 'eisberge': EISBERGE,
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': [quelle, 'Eisberggebiete: Internationale Eispatrouille / Seehandbücher (vereinfacht)']}, blobs)
+
+
+# ---------------------------------------------------------------- 18 · Umweltzonen (ECA, Meeresschutzgebiete, Walschutz)
+ECA_ZONEN = [  # id, Name, seit, NOx-Tier-III ab Baujahr
+    [1, 'ECA Nord- und Ostsee', '2015-01-01', 2021],
+    [2, 'ECA Nordamerika (200 sm)', '2012-08-01', 2016],
+    [3, 'ECA US-Karibik', '2014-01-01', 2016],
+    [4, 'ECA Mittelmeer', '2025-05-01', None],
+    [5, 'ECA Norwegische See', '2027-03-01', None],
+]
+ECA_NORD_OSTSEE = [(62.0, -4.0), (58.6, -4.0), (57.0, -3.4), (56.3, -3.9), (55.6, -3.5), (55.0, -2.4), (53.5, -1.8), (51.5, -2.3), (50.6, -3.4), (50.0, -5.0), (48.5, -5.0), (48.5, -3.0),
+                   (49.0, 0.5), (50.5, 2.4), (51.1, 4.5), (52.5, 6.8), (53.2, 9.6), (53.6, 10.6), (53.6, 14.2), (53.6, 19.2), (55.2, 22.0), (56.6, 24.6), (58.0, 25.2),
+                   (59.0, 28.0), (59.6, 31.0), (60.9, 30.0), (60.6, 25.5), (60.7, 22.8), (61.6, 21.9), (63.2, 22.3), (64.6, 24.9), (65.2, 25.9), (66.2, 25.8),
+                   (66.2, 21.2), (64.0, 19.4), (62.0, 16.4), (60.0, 17.0), (59.6, 17.3), (58.3, 15.6), (56.6, 15.8), (55.9, 14.2), (55.7, 13.4), (56.7, 13.2),
+                   (57.7, 12.4), (58.8, 11.9), (59.9, 11.1), (60.1, 10.0), (59.5, 8.8), (59.3, 7.6), (61.0, 7.6), (62.0, 7.6)]
+ECA_MITTELMEER = [(35.8, -5.6), (36.2, -5.6), (36.9, -5.0), (37.6, -2.0), (38.9, -0.9), (40.4, -0.6), (41.6, 1.2), (42.7, 2.2), (43.6, 3.0), (44.0, 4.6),
+                  (43.9, 6.5), (44.6, 8.0), (45.0, 9.6), (45.7, 12.0), (45.9, 13.6), (45.6, 14.8), (44.4, 16.0), (43.2, 17.8), (42.4, 19.4), (41.3, 20.0),
+                  (41.0, 21.5), (41.2, 23.5), (41.0, 26.2), (41.0, 29.5), (40.0, 29.5), (38.6, 28.0), (37.3, 28.6), (37.1, 30.6), (36.9, 34.0), (37.0, 36.0),
+                  (36.0, 36.7), (34.5, 36.3), (33.2, 35.7), (32.0, 35.1), (31.0, 34.4), (30.9, 32.6), (30.6, 29.0), (30.4, 25.0), (30.2, 20.0), (31.6, 15.5),
+                  (32.6, 12.0), (33.3, 10.5), (35.0, 10.2), (36.6, 9.3), (36.4, 5.0), (36.2, 2.5), (35.4, -0.8), (35.0, -2.5), (35.3, -4.5), (35.7, -5.3)]
+ECA_NORWEGEN = [(62.0, 1.0), (64.0, 3.0), (67.0, 6.0), (70.0, 12.0), (72.0, 20.0), (72.0, 31.0), (69.6, 31.0), (69.0, 20.0), (66.0, 14.0), (63.0, 10.0), (62.0, 7.6)]
+WALSCHUTZ = [  # Name, Süd, West, Nord, Ost, Monate, Höchstfahrt kn (0 = nur Vorsicht), Art
+    ['Cape Cod Bay (Nordkaper)', 41.75, -70.6, 42.1, -70.0, [1, 2, 3, 4, 5], 10, 'Pflicht'],
+    ['Off Race Point (Nordkaper)', 41.7, -70.5, 42.5, -69.2, [3, 4], 10, 'Pflicht'],
+    ['Great South Channel (Nordkaper)', 41.0, -69.6, 42.1, -68.6, [4, 5, 6, 7], 10, 'Pflicht'],
+    ['Block Island Sound (Nordkaper)', 40.9, -72.0, 41.4, -71.0, [11, 12, 1, 2, 3, 4], 10, 'Pflicht'],
+    ['Einfahrt New York / New Jersey (Nordkaper)', 40.15, -74.1, 40.75, -73.3, [11, 12, 1, 2, 3, 4], 10, 'Pflicht'],
+    ['Delaware Bay (Nordkaper)', 38.5, -75.2, 39.2, -74.6, [11, 12, 1, 2, 3, 4], 10, 'Pflicht'],
+    ['Chesapeake-Einfahrt (Nordkaper)', 36.6, -76.2, 37.3, -75.6, [11, 12, 1, 2, 3, 4], 10, 'Pflicht'],
+    ['Morehead City / Beaufort (Nordkaper)', 34.3, -77.1, 34.8, -76.3, [11, 12, 1, 2, 3, 4], 10, 'Pflicht'],
+    ['Wilmington (Nordkaper)', 33.5, -78.3, 34.0, -77.6, [11, 12, 1, 2, 3, 4], 10, 'Pflicht'],
+    ['Charleston / Savannah (Nordkaper)', 31.8, -80.9, 32.9, -79.4, [11, 12, 1, 2, 3, 4], 10, 'Pflicht'],
+    ['Südost-USA Kalbungsgebiet (Nordkaper)', 29.75, -81.5, 31.45, -80.86, [11, 12, 1, 2, 3, 4], 10, 'Pflicht'],
+    ['Sankt-Lorenz-Golf (Nordkaper)', 47.0, -65.5, 49.2, -61.5, [4, 5, 6, 7, 8, 9, 10, 11], 10, 'Pflicht'],
+    ['Glacier Bay (Buckelwale)', 58.4, -136.9, 59.0, -135.8, [5, 6, 7, 8, 9], 13, 'Pflicht'],
+    ['Hawaii Buckelwal-Schutzgebiet', 20.2, -157.3, 21.4, -155.9, [12, 1, 2, 3, 4], 12, 'freiwillig'],
+    ['Hauraki Gulf (Brydewale)', -36.9, 174.8, -36.2, 175.6, list(range(1, 13)), 10, 'freiwillig'],
+    ['Südküste Sri Lanka (Blauwale)', 5.6, 80.0, 6.0, 81.5, [12, 1, 2, 3, 4], 0, 'Vorsicht'],
+    ['Pelagos-Schutzgebiet (Ligurisches Meer)', 42.6, 7.0, 44.4, 10.0, list(range(1, 13)), 13, 'freiwillig'],
+    ['Straße von Gibraltar (Pottwale)', 35.85, -5.8, 36.1, -5.25, [4, 5, 6, 7, 8], 13, 'freiwillig'],
+    ['Kanaren – Teneriffa/La Gomera (Grindwale)', 27.9, -17.0, 28.6, -16.1, list(range(1, 13)), 13, 'freiwillig'],
+    ['Hellenischer Graben (Pottwale)', 34.5, 20.5, 37.5, 26.0, list(range(1, 13)), 0, 'Vorsicht'],
+    ['Skjálfandi / Húsavík (Buckelwale)', 65.9, -17.8, 66.3, -17.2, [5, 6, 7, 8, 9], 0, 'Vorsicht'],
+]
+PSSA = [  # Name, Süd, West, Nord, Ost, Hinweis
+    ['Great Barrier Reef / Torres-Straße', -24.5, 142.0, -9.5, 154.0, 'Lotsenpflicht in Inner Route und Torres-Straße, REEFREP-Meldung'],
+    ['Galápagos', -1.8, -92.2, 1.7, -89.0, 'Area to be avoided – nur mit Genehmigung'],
+    ['Wattenmeer', 52.9, 4.6, 55.6, 9.0, 'Besonders empfindliches Meeresgebiet – Ölverschmutzung vermeiden'],
+    ['Kanarische Inseln', 27.5, -18.5, 29.5, -13.2, 'Verkehrstrennungsgebiete und Meidungsgebiete zwischen den Inseln'],
+    ['Florida Keys', 24.3, -82.2, 25.4, -80.1, 'Area to be avoided an den Riffen'],
+    ['Papahānaumokuākea (Nordwest-Hawaii)', 22.5, -180.0, 29.0, -160.5, 'Meldepflicht CORAL SHIPREP'],
+    ['Westeuropäische Gewässer', 43.0, -12.0, 59.0, -3.0, 'Tankermeldung 48 h vor Einfahrt'],
+    ['Malpelo-Insel', 3.8, -81.8, 4.2, -81.3, 'Area to be avoided'],
+]
+
+
+def zonen_raster(Z=10):
+    """Grundraster 0,1° (Zeilen Süd->Nord, Längen -180..180), Zellmitten."""
+    gy = -90 + (np.arange(180 * Z) + 0.5) / Z
+    gx = -180 + (np.arange(360 * Z) + 0.5) / Z
+    return gy, gx
+
+
+def polygon_raster(poly, gy, gx):
+    """Punkt-in-Polygon (lat, lon) auf dem Raster, gerade-ungerade-Regel."""
+    Y, X = np.meshgrid(gy, gx, indexing='ij')
+    inn = np.zeros(Y.shape, bool)
+    n = len(poly)
+    for i in range(n):
+        y1, x1 = poly[i]
+        y2, x2 = poly[(i + 1) % n]
+        if y1 == y2:
+            continue
+        c = ((y1 > Y) != (y2 > Y)) & (X < (x2 - x1) * (Y - y1) / (y2 - y1) + x1)
+        inn ^= c
+    return inn
+
+
+def naechstes_land(land_id, gy, Z, kmmax):
+    """Abstand (km) zum nächsten Land und dessen Kennung, bandweise mit breitenrichtiger Längenskala."""
+    from scipy.ndimage import distance_transform_edt
+    H, W = land_id.shape
+    dist = np.full((H, W), np.inf, np.float32)
+    wer = np.zeros((H, W), land_id.dtype)
+    rand = int(math.ceil(kmmax / 111.0 * Z)) + 2
+    for y0 in range(0, H, 5 * Z):
+        y1 = min(H, y0 + 5 * Z)
+        a0, a1 = max(0, y0 - rand), min(H, y1 + rand)
+        cl = max(0.05, math.cos(math.radians(gy[(y0 + y1) // 2])))
+        sub = land_id[a0:a1]
+        if not (sub > 0).any():
+            continue
+        sub3 = np.concatenate([sub[:, -rand * 3:], sub, sub[:, :rand * 3]], axis=1)  # Datumsgrenze
+        d, idx = distance_transform_edt(sub3 == 0, sampling=(111.0 / Z, 111.0 * cl / Z), return_indices=True)
+        d = d[:, rand * 3:rand * 3 + W]
+        iy, ix = idx[0][:, rand * 3:rand * 3 + W], idx[1][:, rand * 3:rand * 3 + W]
+        dist[y0:y1] = d[y0 - a0:y1 - a0]
+        wer[y0:y1] = sub3[iy, ix][y0 - a0:y1 - a0]
+    return dist, wer
+
+
+def wdpa_marin():
+    """Meeresschutzgebiete aus der WDPA (Protected Planet). Gibt Liste von Geometrien zurück oder None."""
+    import shapely
+    from pyogrio.raw import read as ogr_read
+    mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+    t = time.gmtime()
+    kand = []
+    for k in range(0, 4):
+        m = (t.tm_mon - 1 - k) % 12
+        y = t.tm_year - (1 if t.tm_mon - 1 - k < 0 else 0)
+        for muster in ('WDPA_WDOECM_%s%d_Public_marine_shp.zip', 'WDPA_%s%d_Public_shp.zip'):
+            kand.append('https://d1gam3xoknrgr2.cloudfront.net/current/' + muster % (mon[m], y))
+    z = None
+    for u in kand:
+        z = lade(u, os.path.join(CACHE, 'wdpa_' + u.rsplit('/', 1)[-1]), versuche=1, min_bytes=10_000_000, kopf=BROWSER)
+        if z:
+            break
+    if not z:
+        return None
+    geoms = []
+    with zipfile.ZipFile(z) as zf:
+        innen = [n for n in zf.namelist() if n.lower().endswith('.zip')]
+        quellen = []
+        if innen:
+            for n in innen:
+                ziel = os.path.join(CACHE, 'wdpa_teil_' + os.path.basename(n))
+                if not os.path.exists(ziel):
+                    with zf.open(n) as s, open(ziel, 'wb') as d:
+                        d.write(s.read())
+                with zipfile.ZipFile(ziel) as z2:
+                    quellen += ['/vsizip/' + ziel + '/' + x for x in z2.namelist() if x.endswith('.shp') and 'polygon' in x.lower()]
+        else:
+            quellen = ['/vsizip/' + z + '/' + x for x in zf.namelist() if x.endswith('.shp') and 'polygon' in x.lower()]
+    for q in quellen:
+        try:
+            r = ogr_read(q, read_geometry=True)
+            felder = list(r[0]['fields'])
+            g = shapely.from_wkb(r[2])
+            if 'MARINE' in felder:
+                mar = np.array([str(x) for x in r[3][felder.index('MARINE')]])
+                g = g[(mar == '1') | (mar == '2')]
+            geoms += list(g)
+        except Exception as e:
+            log('  WDPA-Teil nicht lesbar:', e)
+    return geoms
+
+
+def umweltzonen():
+    import shapely
+    from pyogrio.raw import read as ogr_read
+    from rasterio.features import rasterize
+    from rasterio.transform import from_bounds
+    Z = 10
+    gy, gx = zonen_raster(Z)
+    H, W = len(gy), len(gx)
+    eca = np.zeros((H, W), np.uint8)
+    # Nordamerika: 200 sm vor US-/kanadischer Küste, näher an USA/Kanada als an anderen Ländern, südlich 60,5° N
+    z = lade('https://naciscdn.org/naturalearth/50m/cultural/ne_50m_admin_0_countries.zip', os.path.join(CACHE, 'ne_50m_admin_0_countries.zip'), min_bytes=100_000)
+    if not z:
+        sys.exit('Natural-Earth-Länder nicht ladbar')
+    with zipfile.ZipFile(z) as zf:
+        shp = [n for n in zf.namelist() if n.endswith('.shp')][0]
+    r = ogr_read('/vsizip/' + z + '/' + shp, read_geometry=True)
+    felder = list(r[0]['fields'])
+    iso = [str(x) for x in r[3][felder.index('ADM0_A3') if 'ADM0_A3' in felder else felder.index('ISO_A3')]]
+    geoms = shapely.from_wkb(r[2])
+    kenn = {'USA': 1, 'CAN': 1, 'PRI': 3, 'VIR': 3}
+    werte = [(g, kenn.get(c, 2)) for g, c in zip(geoms, iso) if g is not None]
+    land = rasterize(werte, out_shape=(H, W), transform=from_bounds(-180, -90, 180, 90, W, H), fill=0, dtype='uint8')[::-1, :]
+    dist, wer = naechstes_land(land, gy, Z, 380)
+    Y = gy[:, None] + np.zeros((1, W))
+    na = (land == 0) & (wer == 1) & (dist <= 370.4) & (Y < 60.5)
+    karibik = (land == 0) & (wer == 3) & (dist <= 92.6)  # Puerto Rico und Amerikanische Jungferninseln, ≈ 50 sm
+    X = gx[None, :] + np.zeros((H, 1))
+    eca[na] = 2
+    eca[karibik] = 3
+    eca[(polygon_raster(ECA_NORD_OSTSEE, gy, gx)) & (land == 0)] = 1
+    eca[polygon_raster(ECA_MITTELMEER, gy, gx) & (land == 0)] = 4
+    eca[(polygon_raster(ECA_NORWEGEN, gy, gx)) & (land == 0) & (eca == 0)] = 5
+    for i, n, *_ in ECA_ZONEN:
+        log(n, int((eca == i).sum()), 'Zellen')
+    # Meeresschutzgebiete
+    mpa = np.zeros((H, W), np.uint8)
+    g = None
+    try:
+        g = wdpa_marin()
+    except Exception as e:
+        log('  WDPA:', e)
+    mpa_quelle = None
+    if g:
+        mpa = rasterize([(x, 1) for x in g if x is not None and not x.is_empty], out_shape=(H, W), transform=from_bounds(-180, -90, 180, 90, W, H), fill=0, dtype='uint8', all_touched=True)[::-1, :]
+        mpa[land > 0] = 0
+        mpa_quelle = 'UNEP-WCMC & IUCN, Protected Planet – World Database on Protected Areas (nur nichtkommerzielle Nutzung)'
+        log('Meeresschutzgebiete:', len(g), 'Flächen,', int(mpa.sum()), 'Zellen')
+    else:
+        log('⚠ Meeresschutzgebiete (WDPA) nicht ladbar – Paket ohne diese Ebene')
+    blobs = [gzip.compress(eca.tobytes(), 9), gzip.compress(mpa.tobytes(), 9)]
+    schreibe_paket(os.path.join(OUT, 'umweltzonen.dat'), 'MSFU',
+                   {'format': 'MSFU', 'name': 'Umweltzonen auf See', 'zellen_pro_grad': Z, 'breite': W, 'hoehe': H,
+                    'ebenen': {'eca': [0, len(blobs[0])], 'mpa': [len(blobs[0]), len(blobs[1])]}, 'eca': ECA_ZONEN, 'walschutz': WALSCHUTZ, 'pssa': PSSA,
+                    'skala': 'uint8 je 0,1°-Zelle, Zeilen Süd->Nord: eca = Zonen-Id, mpa = 1 Meeresschutzgebiet',
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'sources': [x for x in ['MARPOL Anlage VI (ECA-Grenzen, vereinfacht)', 'Natural Earth (Ländergrenzen)', mpa_quelle,
+                                            'NOAA Fisheries / Transport Canada / Nationalparks (Walschutz, vereinfacht)', 'IMO PSSA (vereinfacht)'] if x]}, blobs)
+
+
+# ---------------------------------------------------------------- 19 · Walsichtungen (OBIS)
+WALARTEN = [  # Spielname, wissenschaftlich, WoRMS-AphiaID
+    ('Buckelwal', 'Megaptera novaeangliae', 137092), ('Blauwal', 'Balaenoptera musculus', 137090), ('Finnwal', 'Balaenoptera physalus', 137091),
+    ('Zwergwal', 'Balaenoptera acutorostrata', 137087), ('Pottwal', 'Physeter macrocephalus', 137119), ('Orca', 'Orcinus orca', 137102),
+    ('Grauwal', 'Eschrichtius robustus', 137093), ('Nordkaper', 'Eubalaena glacialis', 159023), ('Südkaper', 'Eubalaena australis', 254999),
+    ('Grindwal', 'Globicephala melas', 137097), ('Großer Tümmler', 'Tursiops truncatus', 137111), ('Gemeiner Delfin', 'Delphinus delphis', 137094),
+]
+
+
+def wale():
+    api = 'https://api.obis.org/v3/occurrence'
+    arten = {}
+    for name, wiss, aid in WALARTEN:
+        ziel = os.path.join(CACHE, 'obis_%d.json' % aid)
+        if os.path.exists(ziel):
+            arten[name] = json.load(open(ziel))
+            log(name, '(gespeichert)', len(arten[name]['z']), 'Felder')
+            continue
+        z = {}
+        after, n = None, 0
+        while n < 400_000:
+            if time.time() - T0 > 5.1 * 3600:
+                sys.exit('Zeitlimit erreicht – Zwischenstand gesichert, bitte „wale“ erneut starten')
+            par = {'taxonid': aid, 'size': 10000, 'fields': 'id,decimalLatitude,decimalLongitude,date_mid'}
+            if after:
+                par['after'] = after
+            j = None
+            for v in range(5):
+                try:
+                    j = json.loads(urllib.request.urlopen(urllib.request.Request(api + '?' + urllib.parse.urlencode(par), headers={'User-Agent': 'mein-schiff-welt/1.0'}), timeout=180).read())
+                    break
+                except Exception as e:
+                    log('  OBIS', name, 'Fehler:', e)
+                    time.sleep(15 * (v + 1))
+            if j is None:
+                break
+            R = j.get('results', [])
+            if not R:
+                break
+            for o in R:
+                try:
+                    la, lo = float(o['decimalLatitude']), float(o['decimalLongitude'])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                m = 0
+                if o.get('date_mid'):
+                    m = time.gmtime(o['date_mid'] / 1000).tm_mon
+                k = '%d_%d' % (math.floor(la) + 90, (math.floor(lo) + 180) % 360)
+                e = z.setdefault(k, [0] * 13)
+                e[m] += 1
+            n += len(R)
+            neu = R[-1].get('id')
+            if len(R) < 10000 or not neu or neu == after:
+                break
+            after = neu
+            time.sleep(0.5)
+        arten[name] = {'w': wiss, 'z': z, 'n': n}
+        json.dump(arten[name], open(ziel, 'w'))
+        log(name, n, 'Sichtungen,', len(z), 'Felder')
+    if sum(a['n'] for a in arten.values() if 'n' in a) == 0 and not any(a['z'] for a in arten.values()):
+        sys.exit('Keine Walsichtungen von OBIS erhalten')
+    with gzip.open(os.path.join(OUT, 'wale.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump({'format': 'MSFW2', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                   'gitter': '1°-Felder (Breite+90)_(Länge+180); je Feld 13 Zahlen: [ohne Datum, Jan … Dez]',
+                   'quelle': 'OBIS – Ocean Biodiversity Information System (Sichtungen, Lizenzen je Datensatz CC0/CC BY)', 'arten': arten}, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(arten), 'Arten')
+
+
+# ---------------------------------------------------------------- 20 · Funk- und Seegebiete
+NAVAREAS = [  # Nummer, Koordinator, Süd, West, Nord, Ost (vereinfachte Rechtecke, erste Übereinstimmung gilt)
+    ['XIX', 'Norwegen', 71.0, -5.0, 90.0, 35.0], ['XX', 'Russland', 66.0, 35.0, 90.0, 125.0], ['XXI', 'Russland', 66.0, 125.0, 90.0, 180.0],
+    ['XVII', 'Kanada', 67.0, -180.0, 90.0, -120.0], ['XVIII', 'Kanada', 67.0, -120.0, 90.0, -5.0],
+    ['III', 'Spanien', 30.0, -5.6, 47.0, 42.0], ['I', 'Vereinigtes Königreich', 48.45, -35.0, 71.0, 35.0],
+    ['II', 'Frankreich', -6.0, -35.0, 48.45, 15.0], ['IV', 'USA', 7.0, -100.0, 67.0, -35.0], ['XII', 'USA', 3.4, -180.0, 67.0, -100.0],
+    ['XVI', 'Peru', -18.35, -120.0, 3.4, -70.0], ['XV', 'Chile', -90.0, -120.0, -18.35, -67.0], ['VI', 'Argentinien', -90.0, -67.0, -35.83, -20.0],
+    ['V', 'Brasilien', -35.83, -67.0, 7.0, -20.0], ['IX', 'Pakistan', 12.0, 32.0, 32.0, 68.0], ['VIII', 'Indien', -30.0, 55.0, 30.0, 95.0],
+    ['VII', 'Südafrika', -90.0, -20.0, -6.0, 55.0], ['VII', 'Südafrika', -6.0, 15.0, 12.0, 55.0], ['X', 'Australien', -90.0, 95.0, -6.0, 170.0],
+    ['XI', 'Japan', -6.0, 95.0, 49.0, 180.0], ['XIII', 'Russland', 49.0, 127.0, 67.0, 180.0], ['XIV', 'Neuseeland', -90.0, 170.0, -6.0, 180.0],
+    ['XIV', 'Neuseeland', -90.0, -180.0, -6.0, -120.0], ['XII', 'USA', -6.0, -180.0, 3.4, -120.0],
+]
+MRCC = [  # Name, Breite, Länge, Rufname / Funk
+    ['MRCC Bremen', 53.08, 8.80, 'Bremen Rescue, DSC 002111240'], ['JRCC Süd-Norwegen (Stavanger)', 58.93, 5.60, 'Stavanger Rescue'],
+    ['JRCC Nord-Norwegen (Bodø)', 67.28, 14.40, 'Bodø Rescue'], ['JRCC Dänemark (Aarhus)', 56.15, 10.20, 'Lyngby Radio'],
+    ['JRCC Schweden (Göteborg)', 57.70, 11.96, 'Sweden Rescue'], ['MRCC Turku', 60.45, 22.27, 'Turku Radio'], ['MRCC Tallinn', 59.44, 24.75, 'Tallinn Rescue'],
+    ['MRCC Gdynia', 54.52, 18.55, 'Gdynia Rescue'], ['JRCC Island (Reykjavík)', 64.15, -21.94, 'Reykjavík Radio'], ['JRCC Grönland (Nuuk)', 64.18, -51.72, 'Aasiaat Radio'],
+    ['MRCC Falmouth', 50.15, -5.06, 'Falmouth Coastguard'], ['MRCC Dover', 51.13, 1.34, 'Dover Coastguard'], ['MRCC Shetland', 60.15, -1.14, 'Shetland Coastguard'],
+    ['MRCC Den Helder', 52.96, 4.76, 'Den Helder Rescue'], ['MRCC Gris-Nez', 50.87, 1.58, 'Gris-Nez Traffic'], ['MRCC Étel', 47.66, -3.20, 'Étel MRCC'],
+    ['MRCC Madrid / Finisterre', 42.88, -9.27, 'Finisterre Tráfico'], ['MRCC Lissabon', 38.70, -9.42, 'Lisboa MRCC'], ['MRCC Ponta Delgada (Azoren)', 37.74, -25.67, 'Delgada MRCC'],
+    ['MRCC Las Palmas', 28.14, -15.42, 'Las Palmas Salvamento'], ['MRCC Palma', 39.56, 2.63, 'Palma Salvamento'], ['MRCC La Garde (Toulon)', 43.10, 5.98, 'CROSS Med'],
+    ['MRCC Rom', 41.83, 12.48, 'Italian MRCC Roma'], ['MRCC Piräus', 37.94, 23.63, 'Olympia Radio / JRCC Piraeus'], ['MRCC Ankara', 39.93, 32.86, 'Türk Radyo'],
+    ['MRCC Malta', 35.90, 14.51, 'Malta Rescue'], ['MRCC Kairo', 30.05, 31.24, 'Egyptian MRCC'], ['MRCC Dschidda', 21.49, 39.18, 'Jeddah MRCC'],
+    ['MRCC Abu Dhabi', 24.45, 54.38, 'UAE MRCC'], ['MRCC Mumbai', 18.94, 72.84, 'MRCC Mumbai'], ['MRCC Colombo', 6.93, 79.85, 'Colombo MRCC'],
+    ['MRCC Singapur', 1.26, 103.82, 'Singapore Port Operations Control'], ['MRCC Hongkong', 22.30, 114.17, 'Hong Kong MRCC'], ['JCG Yokohama', 35.45, 139.65, 'Japan Coast Guard'],
+    ['JRCC Australien (Canberra)', -35.28, 149.13, 'JRCC Australia'], ['RCC Neuseeland (Wellington)', -41.29, 174.78, 'Maritime Radio NZ'],
+    ['JRCC Honolulu', 21.31, -157.87, 'Coast Guard Honolulu'], ['RCC Juneau', 58.30, -134.41, 'Coast Guard Juneau'], ['JRCC Victoria (Kanada)', 48.43, -123.37, 'Victoria Coast Guard'],
+    ['RCC Alameda', 37.77, -122.27, 'Coast Guard Pacific'], ['RCC Miami', 25.77, -80.17, 'Coast Guard Miami'], ['RCC Norfolk', 36.85, -76.29, 'Coast Guard Atlantic'],
+    ['RCC Boston', 42.36, -71.05, 'Coast Guard Boston'], ['JRCC Halifax', 44.65, -63.57, 'Halifax Coast Guard'], ['MRCC Fort-de-France', 14.60, -61.07, 'CROSS Antilles-Guyane'],
+    ['MRCC Rio de Janeiro', -22.89, -43.18, 'Salvamar Sueste'], ['MRCC Buenos Aires', -34.60, -58.37, 'Prefectura Naval'], ['MRCC Valparaíso', -33.04, -71.63, 'Valparaíso Playa Ancha Radio'],
+    ['MRCC Kapstadt', -33.91, 18.43, 'MRCC Cape Town'], ['MRCC Mombasa', -4.06, 39.67, 'RMRCC Mombasa'], ['MRCC Papeete', -17.54, -149.57, 'JRCC Tahiti'],
+]
+GEFAHRENGEBIETE = [  # Name, Süd, West, Nord, Ost, Art, Hinweis
+    ['Golf von Aden / Somalisches Becken', -5.0, 42.0, 16.0, 65.0, 'Piraterie', 'Best Management Practices (BMP), UKMTO-Meldung, Zitadelle vorbereiten'],
+    ['Südliches Rotes Meer / Bab el-Mandeb', 12.0, 41.0, 18.5, 44.5, 'Angriffe auf Schiffe', 'Reederei-Freigabe und Sicherheitslage prüfen, UKMTO-Meldung'],
+    ['Golf von Guinea', -4.0, -3.0, 7.0, 10.0, 'Piraterie', 'BMP West Africa, MDAT-GoG-Meldung, Sicherheitsstufe ISPS 2'],
+    ['Sulu- und Celebessee', 4.0, 118.0, 8.0, 126.0, 'Entführungen', 'ReCAAP-Hinweise beachten, verstärkte Brückenwache'],
+    ['Straße von Singapur / Malakka', 1.0, 103.0, 1.6, 104.6, 'bewaffneter Raub', 'ReCAAP-Meldungen, Zugänge sichern'],
+    ['Nördliches Schwarzes Meer', 44.0, 29.5, 47.0, 40.0, 'Kriegsgebiet', 'Nicht befahren – Minengefahr'],
+]
+GMDSS = {'A1': 'UKW-DSC-Küstenfunkstelle in Reichweite (≈ 20–30 sm)', 'A2': 'GW-DSC-Küstenfunkstelle in Reichweite (≈ 100–150 sm)',
+         'A3': 'Inmarsat-/Iridium-Satellitenabdeckung (70° S – 70° N)', 'A4': 'Polargebiete außerhalb A1–A3'}
+
+
+def seegebiete():
+    json.dump({'format': 'MSFS', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'navareas': NAVAREAS, 'mrcc': MRCC,
+               'gefahren': GEFAHRENGEBIETE, 'gmdss': GMDSS,
+               'hinweis': 'Vereinfachte Spieldaten nach IMO/IHO-Weltnavigationswarndienst, IAMSAR und Joint War Committee – keine aktuelle Lagebeurteilung',
+               'quelle': 'IMO WWNWS (NAVAREA), IAMSAR, IMB Piracy Reporting Centre / ReCAAP / JWC (vereinfacht)'},
+              open(os.path.join(OUT, 'seegebiete.json'), 'w', encoding='utf-8'), ensure_ascii=False, separators=(',', ':'))
+    log('Fertig: seegebiete.json')
+
+
 if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(CACHE, exist_ok=True)
     was = sys.argv[1] if len(sys.argv) > 1 else ''
     {'grundkarte': grundkarte, 'haefen': haefen, 'verkehr': verkehr, 'seezeichen': seezeichen, 'klima': klima,
-     'hindernisse': hindernisse, 'wetter_tage': wetter_tage, 'landmarken': landmarken, 'zeitzonen': zeitzonen, 'feiertage': feiertage, 'tiefen': tiefen, 'hoehen': hoehen}[was]()
+     'hindernisse': hindernisse, 'wetter_tage': wetter_tage, 'landmarken': landmarken, 'zeitzonen': zeitzonen, 'feiertage': feiertage, 'tiefen': tiefen, 'hoehen': hoehen,
+     'landbedeckung': landbedeckung, 'gebaeude': gebaeude, 'nachtlichter': nachtlichter, 'gezeiten': gezeiten, 'meereis': meereis,
+     'umweltzonen': umweltzonen, 'wale': wale, 'seegebiete': seegebiete}[was]()

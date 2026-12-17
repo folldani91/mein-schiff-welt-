@@ -1,0 +1,106 @@
+name: Weltdaten bauen
+
+on:
+  workflow_dispatch:
+    inputs:
+      paket:
+        description: 'Welches Weltpaket soll gebaut werden? (alle = alle Pakete, neue = die 8 neuen Pakete)'
+        required: true
+        default: 'alle'
+        type: choice
+        options:
+          - alle
+          - neue
+          - grundkarte
+          - tiefen
+          - hoehen
+          - haefen
+          - verkehr
+          - seezeichen
+          - hindernisse
+          - landmarken
+          - klima
+          - wetter_tage
+          - zeitzonen
+          - feiertage
+          - landbedeckung
+          - gebaeude
+          - nachtlichter
+          - gezeiten
+          - meereis
+          - umweltzonen
+          - wale
+          - seegebiete
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      liste: ${{ steps.p.outputs.liste }}
+    steps:
+      - id: p
+        run: |
+          if [ "${{ inputs.paket }}" = "alle" ]; then
+            echo 'liste=["grundkarte","tiefen","hoehen","haefen","verkehr","seezeichen","hindernisse","landmarken","klima","wetter_tage","zeitzonen","feiertage","landbedeckung","gebaeude","nachtlichter","gezeiten","meereis","umweltzonen","wale","seegebiete"]' >> "$GITHUB_OUTPUT"
+          elif [ "${{ inputs.paket }}" = "neue" ]; then
+            echo 'liste=["landbedeckung","gebaeude","nachtlichter","gezeiten","meereis","umweltzonen","wale","seegebiete"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'liste=["${{ inputs.paket }}"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  bauen:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        paket: ${{ fromJSON(needs.plan.outputs.liste) }}
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Platz schaffen
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h .
+
+      - name: Dateien holen
+        uses: actions/checkout@v5
+
+      - name: Python einrichten
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Werkzeuge installieren
+        run: pip install numpy scipy shapely pyogrio rasterio netCDF4 holidays
+
+      - name: Zwischenstand vom letzten Lauf holen
+        uses: actions/cache/restore@v4
+        with:
+          path: cache
+          key: weltdaten-${{ matrix.paket }}-${{ github.run_id }}
+          restore-keys: weltdaten-${{ matrix.paket }}-
+
+      - name: Paket bauen (${{ matrix.paket }})
+        run: python weltdaten.py ${{ matrix.paket }}
+
+      - name: Zwischenstand sichern (auch bei Abbruch)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: cache
+          key: weltdaten-${{ matrix.paket }}-${{ github.run_id }}
+
+      - name: Paket als Download bereitstellen
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: weltdaten-${{ matrix.paket }}-${{ github.run_number }}
+          name: Weltdaten ${{ matrix.paket }} (Lauf ${{ github.run_number }})
+          body: Weltweites Zusatzpaket für TUI Cruises Kapitän. Die Datei in den Ordner regionen/ des Spiels legen.
+          files: out/*
