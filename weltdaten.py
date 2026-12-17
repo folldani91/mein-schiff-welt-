@@ -21,6 +21,17 @@ Weltdaten für TUI Cruises Kapitän – baut weltweite Zusatzpakete für den Ord
   python weltdaten.py umweltzonen  -> out/umweltzonen.dat      ECA-Zonen, Meeresschutzgebiete, Walschutzgebiete, PSSA
   python weltdaten.py wale         -> out/wale.json.gz         Walsichtungen je Art, Gebiet und Monat (OBIS)
   python weltdaten.py seegebiete   -> out/seegebiete.json      NAVAREA, Seenotleitstellen, GMDSS-Seegebiete, Gefahrengebiete
+  python weltdaten.py wasserfarbe  -> out/wasserfarbe.dat      Chlorophyll je Monat für die Wasserfarbe (NOAA CoastWatch)
+  python weltdaten.py offshore     -> out/offshore.json.gz     Offshore-Windparks und Plattformen (Wikidata, EMODnet)
+  python weltdaten.py ortsnamen    -> out/ortsnamen.json.gz    Orte ab 1000 Einwohnern (GeoNames)
+  python weltdaten.py stuerme      -> out/stuerme.json.gz      Tropische Wirbelstürme seit 1980 (IBTrACS)
+  python weltdaten.py himmel       -> out/himmel.dat           Bewölkung, Sonne, Gewitter, Nebel je Monat (NOAA PSL)
+  python weltdaten.py kabel        -> out/kabel.json.gz        Seekabel (TeleGeography) und Pipelines (EMODnet)
+  python weltdaten.py schiffstypen -> out/schiffstypen.dat     Verkehr nach Fracht, Tanker, Passagier, Fischerei, Freizeit (Weltbank)
+  python weltdaten.py magnetfeld   -> out/magnetfeld.json.gz   Missweisung und magnetische Breite (IGRF)
+  python weltdaten.py krankenhaeuser -> out/krankenhaeuser.json.gz  Krankenhäuser in Hafennähe (Wikidata)
+  python weltdaten.py flughaefen   -> out/flughaefen.json.gz   Flughäfen und Klinik-Landeplätze (OurAirports)
+  python weltdaten.py lng_bunker   -> out/lng_bunker.json      Häfen mit LNG-Bunkerung
 
 Gemeinsames Paketformat (.dat):  4 Zeichen Kennung | uint32 Version | uint32 Kopflänge | JSON-Kopf | gzip-Blöcke
 """
@@ -1084,7 +1095,10 @@ def gebaeude():
 
 
 # ---------------------------------------------------------------- 15 · Nachtlichter (NASA Black Marble)
-NACHT_URLS = ['https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
+NACHT_URLS = ['https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
+              'https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_3km_geo.tif',
+              'https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/79000/79765/dnb_land_ocean_ice.2012.13500x6750_geo.tif',
+              'https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
               'https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_geo.tif',
               'https://eoimages.gsfc.nasa.gov/images/imagerecords/79000/79765/dnb_land_ocean_ice.2012.13500x6750_geo.tif']
 
@@ -1101,13 +1115,28 @@ def nacht_bloecke(a, Z, B):
     return out
 
 
+def nur_ipv4():
+    """Manche Server sind von GitHub aus nur über IPv4 erreichbar ("Network is unreachable" bei IPv6)."""
+    import socket
+    if getattr(socket, '_nur_v4', False):
+        return
+    orig = socket.getaddrinfo
+
+    def v4(*a, **k):
+        r = orig(*a, **k)
+        return [x for x in r if x[0] == socket.AF_INET] or r
+    socket.getaddrinfo = v4
+    socket._nur_v4 = True
+
+
 def nachtlichter():
+    nur_ipv4()
     import rasterio
     from rasterio.enums import Resampling
     Z, B = 40, 5
     a = None
     for u in NACHT_URLS:
-        p = lade(u, os.path.join(CACHE, os.path.basename(u)), min_bytes=5_000_000, kopf=BROWSER)
+        p = lade(u, os.path.join(CACHE, os.path.basename(u)), versuche=2, min_bytes=5_000_000, kopf=BROWSER)
         if not p:
             continue
         try:
@@ -1196,22 +1225,50 @@ def gezeiten():
     if not z:
         sys.exit('EOT20-Gezeitenmodell nicht ladbar (SEANOE)')
     import re
-    with zipfile.ZipFile(z) as zf:
-        namen = [n for n in zf.namelist() if n.lower().endswith('.nc') and 'ocean' in n.lower()]
-        F = {}
-        for k in GEZ_KONST:
-            m = [n for n in namen if re.search(r'(^|/)%s_' % k, n, re.I)]
-            if not m:
-                sys.exit('Gezeitenkonstante %s fehlt im EOT20-Archiv' % k)
-            ziel = os.path.join(CACHE, 'eot_' + k + '.nc')
-            if not os.path.exists(ziel):
-                with zf.open(m[0]) as s, open(ziel, 'wb') as d:
-                    while True:
-                        b = s.read(1 << 22)
-                        if not b:
-                            break
-                        d.write(b)
-            F[k] = ziel
+    # alle .nc-Dateien finden – auch in Zip-Archiven innerhalb des Archivs
+    nc = {}
+
+    def durchsuchen(pfad, tiefe=0):
+        with zipfile.ZipFile(pfad) as zf:
+            namen = zf.namelist()
+            if tiefe == 0:
+                log('Archiv enthält', len(namen), 'Einträge, z. B.:', ', '.join(namen[:12]))
+            for n in namen:
+                nl = n.lower()
+                if nl.endswith('.zip') and tiefe < 2:
+                    ziel = os.path.join(CACHE, 'eot_innen_' + os.path.basename(n))
+                    if not os.path.exists(ziel):
+                        with zf.open(n) as q, open(ziel + '.teil', 'wb') as d:
+                            while True:
+                                bb = q.read(1 << 24)
+                                if not bb:
+                                    break
+                                d.write(bb)
+                        os.replace(ziel + '.teil', ziel)
+                    durchsuchen(ziel, tiefe + 1)
+                elif nl.endswith('.nc') and 'load' not in nl:
+                    base = os.path.basename(nl)
+                    for k in GEZ_KONST:
+                        kl = k.lower()
+                        if re.match(r'^%s([_.\-]|$)' % kl, base) or re.search(r'[_\-]%s[_.\-]' % kl, base):
+                            gut = 2 if 'ocean' in nl else 1
+                            if k not in nc or gut > nc[k][2]:
+                                nc[k] = (pfad, n, gut)
+    durchsuchen(z)
+    log('Gefundene Konstanten:', ', '.join('%s=%s' % (k, os.path.basename(v[1])) for k, v in sorted(nc.items())))
+    F = {}
+    for k in GEZ_KONST:
+        if k not in nc:
+            sys.exit('Gezeitenkonstante %s fehlt im EOT20-Archiv' % k)
+        ziel = os.path.join(CACHE, 'eot_' + k + '.nc')
+        if not os.path.exists(ziel):
+            with zipfile.ZipFile(nc[k][0]) as zf, zf.open(nc[k][1]) as q, open(ziel, 'wb') as d:
+                while True:
+                    bb = q.read(1 << 22)
+                    if not bb:
+                        break
+                    d.write(bb)
+        F[k] = ziel
     gitter = {}
     for k in GEZ_KONST:
         ds = netCDF4.Dataset(F[k])
@@ -1648,6 +1705,664 @@ def seegebiete():
     log('Fertig: seegebiete.json')
 
 
+# ================================================================ 21–31 · Dritte Paketgruppe
+def wd_box_abfrage(q_kern, name, ps, rand=0.3):
+    """Wikidata-Abfrage in einem Rechteck um eine Hafengruppe."""
+    la0, la1 = min(p[0] for p in ps) - rand, max(p[0] for p in ps) + rand
+    dl = rand / max(0.3, math.cos(math.radians((la0 + la1) / 2)))
+    lo0, lo1 = min(p[1] for p in ps) - dl, max(p[1] for p in ps) + dl
+    q = ('SELECT ?i ?iLabel ?c %s WHERE { SERVICE wikibase:box { ?i wdt:P625 ?c .'
+         ' bd:serviceParam wikibase:cornerSouthWest "Point(%.3f %.3f)"^^geo:wktLiteral .'
+         ' bd:serviceParam wikibase:cornerNorthEast "Point(%.3f %.3f)"^^geo:wktLiteral . } %s'
+         ' SERVICE wikibase:label { bd:serviceParam wikibase:language "de,en,mul". } }') % (q_kern[0], lo0, la0, lo1, la1, q_kern[1])
+    return wd_sparql(q, name)
+
+
+def wd_punkt(r):
+    m = r['c']['value'].replace('Point(', '').replace(')', '').split()
+    return float(m[1]), float(m[0])
+
+
+def hafen_felder():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from auszug import HAEFEN
+    felder = {}
+    for a, b in HAEFEN:
+        felder.setdefault((math.floor(a), math.floor(b)), []).append((a, b))
+    return sorted(felder.items())
+
+
+def worldbank_zips(stichworte):
+    """Download-Links aus dem Weltbank-Katalog der Verkehrsdichte (Datensatz 0037580)."""
+    api = 'https://datacatalogapi.worldbank.org/ddhxext/DatasetView?dataset_unique_id=0037580'
+    links = set()
+    try:
+        j = json.loads(urllib.request.urlopen(urllib.request.Request(api, headers={'User-Agent': 'mein-schiff-welt/1.0'}), timeout=120).read())
+
+        def such(o):
+            if isinstance(o, dict):
+                for v in o.values():
+                    such(v)
+            elif isinstance(o, list):
+                for v in o:
+                    such(v)
+            elif isinstance(o, str) and o.startswith('http') and o.lower().endswith('.zip'):
+                links.add(o)
+        such(j)
+    except Exception as e:
+        log('Weltbank-Katalog nicht lesbar:', e)
+    out = {}
+    for k, worte in stichworte.items():
+        for l in sorted(links):
+            n = l.lower().rsplit('/', 1)[-1]
+            if any(w in n for w in worte):
+                out[k] = l
+                break
+    log('Gefundene Schiffstyp-Dateien:', out)
+    return out
+
+
+# ---------------------------------------------------------------- 21 · Wasserfarbe (Chlorophyll, NOAA CoastWatch)
+ERDDAP_CHL = [('https://coastwatch.pfeg.noaa.gov/erddap/griddap/', 'erdMH1chlamday', 'chlorophyll'),
+              ('https://coastwatch.noaa.gov/erddap/griddap/', 'noaacwNPPVIIRSSQchlaMonthly', 'chlor_a'),
+              ('https://coastwatch.pfeg.noaa.gov/erddap/griddap/', 'nesdisVHNSQchlaMonthly', 'chlor_a')]
+
+
+def wasserfarbe():
+    import netCDF4
+    Z = 4  # 0,25°
+    jahr = time.gmtime().tm_year - 2
+    felder = None
+    quelle = None
+    for server, ds, var in ERDDAP_CHL:
+        try:
+            info = urllib.request.urlopen(urllib.request.Request(server.replace('griddap/', 'info/') + ds + '/index.json', headers=BROWSER), timeout=120).read()
+            dims = [r[2] for r in json.loads(info)['table']['rows'] if r[0] == 'dimension']
+            log('Quelle', ds, 'Dimensionen', dims)
+            monate = []
+            for m in range(1, 13):
+                ziel = os.path.join(CACHE, 'chl_%s_%02d.nc' % (ds, m))
+                if not os.path.exists(ziel):
+                    zeit = '(%d-%02d-15T00:00:00Z)' % (jahr, m)
+                    sel = '[%s]' % zeit + ('[(0.0)]' if 'altitude' in dims or 'zlev' in dims else '') + '[(89.9):6:(-89.9)][(-179.9):6:(179.9)]'
+                    url = server + ds + '.nc?' + var + urllib.parse.quote(sel, safe='():[],.-TZ')
+                    if not lade(url, ziel, versuche=3, min_bytes=100_000, kopf=BROWSER):
+                        raise IOError('Monat %d nicht ladbar' % m)
+                d = netCDF4.Dataset(ziel)
+                a = np.ma.filled(d.variables[var][:].astype(np.float32), np.nan).squeeze()
+                lat = np.array(d.variables['latitude'][:])
+                lon = np.array(d.variables['longitude'][:])
+                d.close()
+                monate.append((a, lat, lon))
+            felder = monate
+            quelle = ds
+            break
+        except Exception as e:
+            log('  ', ds, 'nicht nutzbar:', e)
+    if not felder:
+        sys.exit('Chlorophyll-Daten nicht ladbar (NOAA CoastWatch)')
+    gy = -90 + (np.arange(180 * Z) + 0.5) / Z
+    gx = -180 + (np.arange(360 * Z) + 0.5) / Z
+    blobs, mon, pos = [], [], 0
+    for a, lat, lon in felder:
+        iy = np.clip(np.searchsorted(lat[::-1] if lat[0] > lat[-1] else lat, gy), 0, len(lat) - 1)
+        if lat[0] > lat[-1]:
+            a = a[::-1]
+        ix = np.clip(np.searchsorted(lon, gx), 0, len(lon) - 1)
+        g = a[np.ix_(iy, ix)]
+        # logarithmisch: 0,01 … 30 mg/m³ -> 0 … 250, 255 = keine Daten (Land, Wolken, Polarnacht)
+        q = np.where(np.isfinite(g) & (g > 0), np.clip(np.round((np.log10(np.maximum(g, 0.01)) + 2) / 3.5 * 250), 0, 250), 255).astype(np.uint8)
+        gz = gzip.compress(q.tobytes(), 9)
+        mon.append([pos, len(gz)])
+        blobs.append(gz)
+        pos += len(gz)
+    schreibe_paket(os.path.join(OUT, 'wasserfarbe.dat'), 'MSFA',
+                   {'format': 'MSFA', 'name': 'Wasserfarbe (Chlorophyll) je Monat', 'zellen_pro_grad': Z, 'breite': 360 * Z, 'hoehe': 180 * Z, 'monate': mon, 'jahr': jahr,
+                    'skala': 'uint8 = (log10(Chlorophyll mg/m³)+2)/3,5*250, 255 = keine Daten, Zeilen Süd->Nord',
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['NOAA CoastWatch ERDDAP – ' + quelle]}, blobs)
+
+
+# ---------------------------------------------------------------- 22 · Offshore-Bauwerke (Windparks, Plattformen)
+def offshore():
+    out = []
+    # 1) Wikidata weltweit: Windparks und Bohr-/Förderplattformen
+    for art, klassen in (('wind', ['offshore wind farm', 'wind farm']), ('plattform', ['oil platform', 'offshore platform', 'drilling rig', 'oil production platform'])):
+        werte = ' '.join('"%s"@en' % k for k in klassen)
+        for la in range(-60, 80, 10):
+            for lo in range(-180, 180, 20):
+                q = ('SELECT ?i ?iLabel ?c ?cap ?n WHERE { VALUES ?kl { %s } ?k rdfs:label ?kl . ?i wdt:P31 ?k .'
+                     ' SERVICE wikibase:box { ?i wdt:P625 ?c . bd:serviceParam wikibase:cornerSouthWest "Point(%d %d)"^^geo:wktLiteral .'
+                     ' bd:serviceParam wikibase:cornerNorthEast "Point(%d %d)"^^geo:wktLiteral . }'
+                     ' OPTIONAL { ?i wdt:P2109 ?cap }'
+                     ' SERVICE wikibase:label { bd:serviceParam wikibase:language "de,en,mul". } }') % (werte, lo, la, lo + 20, la + 10)
+                j = wd_sparql(q, 'off_%s_%d_%d' % (art, la, lo))
+                if not j:
+                    continue
+                for r in j['results']['bindings']:
+                    try:
+                        a, b = wd_punkt(r)
+                    except Exception:
+                        continue
+                    name = r.get('iLabel', {}).get('value', '')
+                    cap = None
+                    try:
+                        cap = float(r['cap']['value'])
+                        if cap > 50000:  # Watt statt Megawatt
+                            cap /= 1e6
+                    except (KeyError, ValueError):
+                        pass
+                    n = None
+                    try:
+                        n = int(float(r['n']['value']))
+                    except (KeyError, ValueError):
+                        pass
+                    out.append([round(a, 4), round(b, 4), art, name[:60], n, round(cap) if cap else None, 'wd'])
+                time.sleep(0.6)
+        log(art, len(out), 'Einträge')
+    # 2) EMODnet (Europa): Windparks mit Turbinenzahl und Plattformen
+    for typ, art in (('windfarmspoly', 'wind'), ('platforms', 'plattform')):
+        try:
+            url = ('https://ows.emodnet-humanactivities.eu/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=emodnet:%s'
+                   '&OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326') % typ
+            p = lade(url, os.path.join(CACHE, 'emodnet_%s.json' % typ), versuche=2, min_bytes=1000, kopf=BROWSER)
+            if not p:
+                continue
+            J = json.load(open(p, encoding='utf-8'))
+            k = 0
+            for f in J.get('features', []):
+                g, pr = f.get('geometry') or {}, f.get('properties') or {}
+                c = g.get('coordinates')
+                if not c:
+                    continue
+                while isinstance(c[0], list):
+                    c = c[0] if not isinstance(c[0][0], (int, float)) else [sum(x[0] for x in c) / len(c), sum(x[1] for x in c) / len(c)]
+                lo_, la_ = float(c[0]), float(c[1])
+                if abs(la_) > 90:  # Achsen vertauscht
+                    la_, lo_ = lo_, la_
+                name = str(pr.get('NAME') or pr.get('name') or pr.get('NAME_EN') or '')[:60]
+                n = None
+                for key in ('N_TURBINES', 'n_turbines', 'NUM_TURB', 'TURBINES'):
+                    try:
+                        n = int(float(pr[key]))
+                        break
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                cap = None
+                for key in ('POWER_MW', 'power_mw', 'CAPACITY'):
+                    try:
+                        cap = round(float(pr[key]))
+                        break
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                status = str(pr.get('STATUS') or pr.get('status') or '').lower()
+                if art == 'wind' and status and not any(w in status for w in ('production', 'operation', 'construction', 'betrieb')):
+                    continue
+                out.append([round(la_, 4), round(lo_, 4), art, name, n, cap, 'emodnet'])
+                k += 1
+            log('EMODnet', typ, k)
+        except Exception as e:
+            log('  EMODnet', typ, 'nicht nutzbar:', e)
+    if not out:
+        sys.exit('Keine Offshore-Bauwerke gefunden')
+    # Doppelte (gleicher Ort aus zwei Quellen) zusammenführen, EMODnet bevorzugen
+    out.sort(key=lambda x: 0 if x[6] == 'emodnet' else 1)
+    fertig = []
+    for o in out:
+        if any(abs(o[0] - f[0]) < 0.05 and abs(o[1] - f[1]) < 0.08 and o[2] == f[2] for f in fertig):
+            continue
+        fertig.append(o)
+    with gzip.open(os.path.join(OUT, 'offshore.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump({'format': 'MSFO', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'felder': ['lat', 'lon', 'art', 'name', 'turbinen', 'mw', 'quelle'],
+                   'quelle': 'Wikidata (CC0); EMODnet Human Activities (CC BY 4.0)', 'bauwerke': fertig}, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(fertig), 'Offshore-Bauwerke')
+
+
+# ---------------------------------------------------------------- 23 · Ortsnamen (GeoNames)
+def ortsnamen():
+    z = lade('https://download.geonames.org/export/dump/cities1000.zip', os.path.join(CACHE, 'cities1000.zip'), min_bytes=1_000_000)
+    if not z:
+        sys.exit('GeoNames nicht ladbar')
+    out = []
+    with zipfile.ZipFile(z) as zf:
+        with zf.open('cities1000.txt') as f:
+            for zeile in io.TextIOWrapper(f, encoding='utf-8'):
+                t = zeile.rstrip('\n').split('\t')
+                if len(t) < 15 or t[6] != 'P':
+                    continue
+                try:
+                    out.append([round(float(t[4]), 4), round(float(t[5]), 4), t[1][:40], int(t[14] or 0), t[8]])
+                except ValueError:
+                    pass
+    out.sort(key=lambda x: -x[3])
+    with gzip.open(os.path.join(OUT, 'ortsnamen.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump({'format': 'MSFN2', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'felder': ['lat', 'lon', 'name', 'einwohner', 'land'],
+                   'quelle': 'GeoNames (CC BY 4.0), Orte ab 1000 Einwohnern', 'orte': out}, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(out), 'Orte')
+
+
+# ---------------------------------------------------------------- 24 · Tropische Wirbelstürme (IBTrACS)
+def stuerme():
+    import csv as _csv
+    url = None
+    for v in ('v04r01', 'v04r00'):
+        u = 'https://www.ncei.noaa.gov/data/international-best-track-archive-for-climate-stewardship-ibtracs/%s/access/csv/ibtracs.since1980.list.%s.csv' % (v, v)
+        p = lade(u, os.path.join(CACHE, 'ibtracs_%s.csv' % v), versuche=3, min_bytes=10_000_000)
+        if p:
+            url = p
+            break
+    if not url:
+        sys.exit('IBTrACS nicht ladbar')
+    st = {}
+    with open(url, encoding='utf-8', errors='replace') as f:
+        r = _csv.reader(f)
+        kopf = next(r)
+        next(r)  # Einheitenzeile
+        ix = {k: kopf.index(k) for k in ('SID', 'SEASON', 'BASIN', 'NAME', 'ISO_TIME', 'LAT', 'LON', 'WMO_WIND', 'USA_WIND')}
+        for t in r:
+            iso = t[ix['ISO_TIME']]
+            if not iso or iso[11:13] not in ('00', '06', '12', '18'):
+                continue
+            w = None
+            for k in ('USA_WIND', 'WMO_WIND'):
+                try:
+                    w = int(float(t[ix[k]]))
+                    break
+                except ValueError:
+                    pass
+            try:
+                la, lo = float(t[ix['LAT']]), float(t[ix['LON']])
+            except ValueError:
+                continue
+            import calendar
+            h = int((calendar.timegm(time.strptime(iso[:13], '%Y-%m-%d %H')) - 315532800) // 3600)
+            s = st.setdefault(t[ix['SID']], {'n': t[ix['NAME']].title(), 'b': t[ix['BASIN']], 'y': int(t[ix['SEASON']] or 0), 'p': []})
+            s['p'].append([h, round(la, 1), round(((lo + 180) % 360) - 180, 1), w if w is not None else -1])
+    aus = []
+    for sid, s in st.items():
+        p = sorted(s['p'])
+        winde = [q[3] for q in p if q[3] >= 0]
+        if not winde or max(winde) < 34 or len(p) < 3:
+            continue
+        # fehlende Windwerte auffüllen
+        letzter = winde[0]
+        for q in p:
+            if q[3] < 0:
+                q[3] = letzter
+            letzter = q[3]
+        t0 = p[0][0]
+        aus.append([s['n'] if s['n'] not in ('Not_Named', 'Unnamed', '') else 'ohne Namen', s['b'], s['y'], t0, max(winde),
+                    [[(q[0] - t0) // 6, q[1], q[2], q[3]] for q in p]])
+    with gzip.open(os.path.join(OUT, 'stuerme.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump({'format': 'MSFS2', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                   'felder': ['name', 'becken', 'saison', 'start (Stunden seit 1980-01-01 UTC)', 'max. Wind kn', 'Punkte [6-h-Schritt, Breite, Länge, Wind kn]'],
+                   'quelle': 'NOAA NCEI IBTrACS v04 (Knapp et al.), ab 1980', 'stuerme': aus}, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(aus), 'Stürme')
+
+
+# ---------------------------------------------------------------- 25 · Himmel: Bewölkung, Sonne, Gewitter, Nebel (NOAA PSL)
+def nc_lesen_alt(pfade, var, name):
+    for p in pfade:
+        r = nc_lesen(PSL + p, var, name)
+        if r:
+            return r
+    return None
+
+
+def himmel():
+    tc = nc_lesen_alt(['ncep.reanalysis.derived/other_gauss/tcdc.eatm.mon.ltm.1991-2020.nc', 'ncep.reanalysis.derived/other_gauss/tcdc.eatm.mon.ltm.nc'], 'tcdc', 'tcdc.nc')
+    cp = nc_lesen_alt(['ncep.reanalysis.derived/surface_gauss/cprat.sfc.mon.ltm.1991-2020.nc', 'ncep.reanalysis.derived/surface_gauss/cprat.sfc.mon.ltm.nc'], 'cprat', 'cprat.nc')
+    rh = nc_lesen_alt(['ncep.reanalysis.derived/surface/rhum.sig995.mon.ltm.1991-2020.nc', 'ncep.reanalysis.derived/surface/rhum.sig995.mon.ltm.nc'], 'rhum', 'rhum.nc')
+    t = nc_lesen_alt(['ncep.reanalysis.derived/surface/air.sig995.mon.ltm.1991-2020.nc'], 'air', 'air.nc')
+    ss = nc_lesen_alt(['godas/Derived/pottmp.mon.ltm.1991-2020.nc'], 'pottmp', 'pottmp.nc')
+    if not (tc and cp and rh and t and ss):
+        sys.exit('Himmelsdaten unvollständig')
+    TC, CP, RH, T, SST = auf_raster(*tc), auf_raster(*cp), auf_raster(*rh), auf_raster(*t), auf_raster(*ss)
+    if np.nanmean(T) > 100:
+        T = T - 273.15
+    if np.nanmean(SST[np.isfinite(SST)]) > 100:
+        SST = SST - 273.15
+    CPd = CP * 86400.0  # mm/Tag
+    gewitter = np.clip(CPd / 6.0, 0, 1) * 100
+    warm_ueber_kalt = np.clip((T - np.where(np.isfinite(SST), SST, T) + 1.0) / 3.0, 0, 1)
+    nebel = np.clip((RH - 80) / 18.0, 0, 1) * warm_ueber_kalt * 100
+    nebel = np.where(np.isfinite(SST), nebel, np.clip((RH - 85) / 15.0, 0, 1) * 30)
+    sonne = np.clip(100 - TC * 0.9, 5, 100)
+    felder = {'wolken': TC, 'sonne': sonne, 'gewitter': gewitter, 'nebel': nebel}
+    index, blobs, pos = {}, [], 0
+    for k, a in felder.items():
+        q = np.where(np.isfinite(a), np.clip(np.round(a), 0, 100), 255).astype(np.uint8)
+        gz = gzip.compress(q.tobytes(), 9)
+        index[k] = [pos, len(gz)]
+        blobs.append(gz)
+        pos += len(gz)
+        log(k, 'Mittel', round(float(np.nanmean(a)), 1))
+    schreibe_paket(os.path.join(OUT, 'himmel.dat'), 'MSFH',
+                   {'format': 'MSFH', 'name': 'Bewölkung, Sonne, Gewitter und Nebel je Monat', 'gitter': '12 Monate x 180 x 360 (1°, Süd->Nord, -180..180)', 'felder': index,
+                    'einheiten': {'wolken': '% Bedeckung', 'sonne': '% der möglichen Sonnenstunden (geschätzt)', 'gewitter': 'Index 0–100 aus konvektivem Niederschlag',
+                                  'nebel': 'Index 0–100 aus Luftfeuchte und warmer Luft über kaltem Wasser'},
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['NOAA PSL NCEP/NCAR Reanalyse, Monatsmittel 1991–2020', 'NOAA NCEP GODAS']}, blobs)
+
+
+# ---------------------------------------------------------------- 26 · Seekabel und Pipelines
+def kabel():
+    linien = []
+    J = None
+    for u in ('https://www.submarinecablemap.com/api/v3/cable/cable-geo.json',
+              'https://raw.githubusercontent.com/telegeography/www.submarinecablemap.com/master/web/public/api/v3/cable/cable-geo.json',
+              'https://raw.githubusercontent.com/telegeography/www.submarinecablemap.com/master/public/api/v3/cable/cable-geo.json'):
+        p = lade(u, os.path.join(CACHE, 'cable-geo.json'), versuche=2, min_bytes=100_000, kopf=BROWSER)
+        if p:
+            J = json.load(open(p, encoding='utf-8'))
+            break
+    if not J:
+        sys.exit('Seekabelkarte nicht ladbar')
+    for f in J.get('features', []):
+        g = f.get('geometry') or {}
+        name = str((f.get('properties') or {}).get('name') or '')[:60]
+        teile = g.get('coordinates') or []
+        if g.get('type') == 'LineString':
+            teile = [teile]
+        for t in teile:
+            pts = [[round(c[1], 3), round(c[0], 3)] for c in t]
+            if len(pts) >= 2:
+                linien.append(['kabel', name, pts])
+    log(len(linien), 'Kabelabschnitte')
+    try:
+        url = ('https://ows.emodnet-humanactivities.eu/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=emodnet:pipelines'
+               '&OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326')
+        p = lade(url, os.path.join(CACHE, 'emodnet_pipelines.json'), versuche=2, min_bytes=1000, kopf=BROWSER)
+        if p:
+            k = 0
+            for f in json.load(open(p, encoding='utf-8')).get('features', []):
+                g = f.get('geometry') or {}
+                teile = g.get('coordinates') or []
+                if g.get('type') == 'LineString':
+                    teile = [teile]
+                for t in teile:
+                    pts = [[round(c[1], 3), round(c[0], 3)] for c in t if len(c) >= 2]
+                    if pts and abs(pts[0][0]) > 90:
+                        pts = [[b, a] for a, b in pts]
+                    if len(pts) >= 2:
+                        linien.append(['pipeline', str((f.get('properties') or {}).get('name') or '')[:60], pts])
+                        k += 1
+            log(k, 'Pipelineabschnitte (EMODnet)')
+    except Exception as e:
+        log('  Pipelines nicht nutzbar:', e)
+    with gzip.open(os.path.join(OUT, 'kabel.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump({'format': 'MSFK2', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'felder': ['art', 'name', 'punkte [Breite, Länge]'],
+                   'quelle': 'TeleGeography Submarine Cable Map (CC BY-SA 4.0); EMODnet Human Activities (CC BY 4.0)', 'linien': linien}, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(linien), 'Linien')
+
+
+# ---------------------------------------------------------------- 27 · Schiffstypen nach Gebiet (Weltbank, AIS 2015–2021)
+SCHIFFSTYPEN = {'fracht': ['commercial', 'cargo'], 'tanker': ['oil', 'gas'], 'passagier': ['passenger'], 'fischerei': ['fishing'], 'freizeit': ['leisure']}
+
+
+def _typ_band(args):
+    tif, r, B, Z, ziel = args
+    import rasterio
+    from rasterio.windows import from_bounds
+    from rasterio.enums import Resampling
+    if os.path.exists(ziel):
+        return r
+    s = -90 + r * B
+    with rasterio.open(tif) as ds:
+        win = from_bounds(-180, s, 180, s + B, ds.transform)
+        a = ds.read(1, window=win, out_shape=(B * Z, 360 * Z), resampling=Resampling.average, boundless=True, fill_value=0).astype(np.float32)[::-1, :]
+    a[~np.isfinite(a)] = 0
+    a[a < 0] = 0
+    np.savez_compressed(ziel, q=np.clip(np.round(np.log10(1 + a) * 40), 0, 255).astype(np.uint8))
+    return r
+
+
+def schiffstypen():
+    from concurrent.futures import ProcessPoolExecutor
+    Z, B = 10, 5
+    links = worldbank_zips(SCHIFFSTYPEN)
+    if not links:
+        sys.exit('Keine Schiffstyp-Dateien im Weltbank-Katalog gefunden')
+    for typ, url in links.items():
+        fertig = all(os.path.exists(os.path.join(CACHE, 'st_%s_%02d.npz' % (typ, r))) for r in range(180 // B))
+        if fertig:
+            log(typ, 'bereits fertig (gespeichert)')
+            continue
+        if time.time() - T0 > 4.6 * 3600:
+            sys.exit('Zeitlimit erreicht – Zwischenstand gesichert, bitte „schiffstypen“ erneut starten')
+        z = lade(url, os.path.join(CACHE, 'st_%s.zip' % typ), min_bytes=10_000_000)
+        if not z:
+            log('  ', typ, 'nicht ladbar – übersprungen')
+            continue
+        tif = os.path.join(CACHE, 'st_%s.tif' % typ)
+        with zipfile.ZipFile(z) as zf:
+            name = [n for n in zf.namelist() if n.lower().endswith('.tif')][0]
+            log('Entpacke', typ, name)
+            with zf.open(name) as q, open(tif, 'wb') as f:
+                while True:
+                    b = q.read(1 << 24)
+                    if not b:
+                        break
+                    f.write(b)
+        os.remove(z)
+        auftraege = [(tif, r, B, Z, os.path.join(CACHE, 'st_%s_%02d.npz' % (typ, r))) for r in range(180 // B)]
+        with ProcessPoolExecutor(max(1, min(4, os.cpu_count() or 2))) as ex:
+            for r in ex.map(_typ_band, auftraege):
+                if time.time() - T0 > 5.2 * 3600:
+                    sys.exit('Zeitlimit erreicht – Zwischenstand gesichert, bitte „schiffstypen“ erneut starten')
+        os.remove(tif)
+        log(typ, 'fertig')
+    typen = list(SCHIFFSTYPEN)
+    N = B * Z
+    index, blobs, pos = {}, [], 0
+    for r in range(180 // B):
+        baender = []
+        for typ in typen:
+            p = os.path.join(CACHE, 'st_%s_%02d.npz' % (typ, r))
+            baender.append(np.load(p)['q'] if os.path.exists(p) else np.zeros((N, 360 * Z), np.uint8))
+        for c in range(360 // B):
+            teile = [np.ascontiguousarray(b[:, c * N:(c + 1) * N]) for b in baender]
+            if not any(t.any() for t in teile):
+                continue
+            gz = gzip.compress(b''.join(t.tobytes() for t in teile), 9)
+            index['%d_%d' % (r, c)] = [pos, len(gz)]
+            blobs.append(gz)
+            pos += len(gz)
+    schreibe_paket(os.path.join(OUT, 'schiffstypen.dat'), 'MSFY',
+                   {'format': 'MSFY', 'name': 'Schiffsverkehr nach Schiffstyp', 'zellen_pro_grad': Z, 'block': B, 'blocks': index, 'typen': typen,
+                    'vorhanden': [t for t in typen if t in links], 'skala': 'je Typ eine Ebene uint8 = 40*log10(1+AIS-Positionen), Zeilen Süd->Nord',
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['Weltbank / IMF – Global Shipping Traffic Density (AIS 2015–2021)']}, blobs)
+
+
+# ---------------------------------------------------------------- 28 · Erdmagnetfeld: Missweisung und magnetische Breite (IGRF)
+def igrf_koeffizienten():
+    for u in ('https://www.ngdc.noaa.gov/IAGA/vmod/coeffs/igrf14coeffs.txt', 'https://www.ncei.noaa.gov/IAGA/vmod/coeffs/igrf14coeffs.txt',
+              'https://www.ngdc.noaa.gov/IAGA/vmod/coeffs/igrf13coeffs.txt'):
+        p = lade(u, os.path.join(CACHE, u.rsplit('/', 1)[-1]), versuche=2, min_bytes=10_000, kopf=BROWSER)
+        if p:
+            return p
+    return None
+
+
+def igrf_lesen(p, jahr):
+    g, h = {}, {}
+    epochen = None
+    for z in open(p, encoding='utf-8', errors='replace'):
+        t = z.split()
+        if not t:
+            continue
+        if t[0] in ('g/h', 'c/s') and epochen is None and len(t) > 5:
+            continue
+        if t[0] == 'g/h' and 'n' in t:
+            continue
+        if t[0] in ('c/s',):
+            epochen = t
+            continue
+        if t[0] in ('g', 'h'):
+            n, m = int(t[1]), int(t[2])
+            werte = [float(x) for x in t[3:]]
+            basis, sv = werte[-2], werte[-1]  # letzte Epoche und jährliche Änderung
+            letzte = 2025.0 if 'igrf14' in p else 2020.0
+            v = basis + sv * (jahr - letzte)
+            (g if t[0] == 'g' else h)[(n, m)] = v
+    return g, h
+
+
+def igrf_feld(g, h, lat, lon):
+    """Nord-, Ost-Komponente (nT) auf der Erdoberfläche (Kugelnäherung) für Gitter lat, lon (Grad)."""
+    nmax = max(n for n, m in g)
+    th = np.radians(90.0 - lat)
+    ph = np.radians(lon)
+    ct, st = np.cos(th), np.maximum(np.sin(th), 1e-6)
+    P = {(0, 0): np.ones_like(th)}
+    dP = {(0, 0): np.zeros_like(th)}
+    for n in range(1, nmax + 1):
+        for m in range(0, n + 1):
+            if n == m:
+                if n == 1:
+                    P[(1, 1)] = st
+                    dP[(1, 1)] = ct
+                else:
+                    k = math.sqrt((2 * n - 1) / (2 * n))
+                    P[(n, n)] = k * st * P[(n - 1, n - 1)]
+                    dP[(n, n)] = k * (ct * P[(n - 1, n - 1)] + st * dP[(n - 1, n - 1)])
+            else:
+                a = (2 * n - 1) / math.sqrt(n * n - m * m)
+                b = math.sqrt(((n - 1) ** 2 - m * m) / (n * n - m * m)) if n - 2 >= m else 0.0
+                P[(n, m)] = a * ct * P[(n - 1, m)] - (b * P[(n - 2, m)] if b else 0)
+                dP[(n, m)] = a * (ct * dP[(n - 1, m)] - st * P[(n - 1, m)]) - (b * dP[(n - 2, m)] if b else 0)
+    X = np.zeros_like(th)
+    Y = np.zeros_like(th)
+    for (n, m), gv in g.items():
+        hv = h.get((n, m), 0.0)
+        cm, sm = np.cos(m * ph), np.sin(m * ph)
+        X += (gv * cm + hv * sm) * dP[(n, m)]
+        Y += m * (gv * sm - hv * cm) * P[(n, m)] / st
+    return X, Y  # X = -B_theta (Norden), Y = B_phi (Osten)
+
+
+def magnetfeld():
+    p = igrf_koeffizienten()
+    if not p:
+        sys.exit('IGRF-Koeffizienten nicht ladbar')
+    jahr = float(time.gmtime().tm_year + 1)
+    g, h = igrf_lesen(p, jahr)
+    g2, h2 = igrf_lesen(p, jahr + 1)
+    lat = np.arange(-89.5, 90, 1.0)
+    lon = np.arange(-179.5, 180, 1.0)
+    LA, LO = np.meshgrid(lat, lon, indexing='ij')
+    X, Y = igrf_feld(g, h, LA, LO)
+    X2, Y2 = igrf_feld(g2, h2, LA, LO)
+    D = np.degrees(np.arctan2(Y, X))
+    D2 = np.degrees(np.arctan2(Y2, X2))
+    dD = ((D2 - D + 180) % 360) - 180
+    # magnetische (geomagnetische) Breite aus dem Dipolanteil
+    g10, g11, h11 = g[(1, 0)], g[(1, 1)], h[(1, 1)]
+    B0 = math.sqrt(g10 ** 2 + g11 ** 2 + h11 ** 2)
+    pol_la = 90 - math.degrees(math.acos(-g10 / B0))
+    pol_lo = math.degrees(math.atan2(-h11, -g11))
+    r = np.radians
+    mlat = np.degrees(np.arcsin(np.sin(r(LA)) * math.sin(r(pol_la)) + np.cos(r(LA)) * math.cos(r(pol_la)) * np.cos(r(LO - pol_lo))))
+    for n, a, b in [('Kiel', 54.3, 10.1), ('New York', 40.7, -74.0), ('Kapstadt', -33.9, 18.4), ('Tromsø', 69.6, 19.0), ('Sydney', -33.9, 151.2)]:
+        i, k = int(a + 90), int(b + 180)
+        log('Missweisung %-9s %+.1f°  magn. Breite %.1f°' % (n, D[i, k], mlat[i, k]))
+    with gzip.open(os.path.join(OUT, 'magnetfeld.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump({'format': 'MSFM2', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'epoche': jahr,
+                   'gitter': '180 Breiten (Süd->Nord, Zellmitten) x 360 Längen (-180..180), 1°',
+                   'missweisung_zehntelgrad': np.round(D * 10).astype(int).ravel().tolist(), 'aenderung_hundertstelgrad_pro_jahr': np.round(dD * 100).astype(int).ravel().tolist(),
+                   'magn_breite_zehntelgrad': np.round(mlat * 10).astype(int).ravel().tolist(), 'pol': [round(pol_la, 2), round(pol_lo, 2)],
+                   'quelle': 'IAGA International Geomagnetic Reference Field (IGRF), Kugelnäherung'}, f, separators=(',', ':'))
+    log('Fertig: magnetfeld.json.gz')
+
+
+# ---------------------------------------------------------------- 29 · Krankenhäuser in Hafennähe (Wikidata)
+def krankenhaeuser():
+    out, seen, fehl = [], set(), 0
+    kern = ('?beds', '?i wdt:P31/wdt:P279* wd:Q16917 . OPTIONAL { ?i wdt:P6801 ?beds }')
+    for i, (k, ps) in enumerate(hafen_felder()):
+        if time.time() - T0 > 5.1 * 3600:
+            sys.exit('Zeitlimit erreicht – bitte „krankenhaeuser“ erneut starten')
+        j = wd_box_abfrage(kern, 'kh_%d_%d' % k, ps, 0.35)
+        if j is None:
+            fehl += 1
+            continue
+        for r in j['results']['bindings']:
+            qid = r['i']['value'].rsplit('/', 1)[-1]
+            name = r.get('iLabel', {}).get('value', '')
+            if qid in seen or not name or name == qid:
+                continue
+            seen.add(qid)
+            try:
+                a, b = wd_punkt(r)
+            except Exception:
+                continue
+            beds = None
+            try:
+                beds = int(float(r['beds']['value']))
+            except (KeyError, ValueError):
+                pass
+            out.append([round(a, 5), round(b, 5), name[:70], beds])
+        if i % 40 == 0:
+            log('Feld', i, '–', len(out), 'Krankenhäuser')
+        time.sleep(1.0)
+    with gzip.open(os.path.join(OUT, 'krankenhaeuser.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump({'format': 'MSFK3', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'felder': ['lat', 'lon', 'name', 'betten'],
+                   'quelle': 'Wikidata (CC0)', 'krankenhaeuser': out}, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(out), 'Krankenhäuser,', fehl, 'Felder ohne Antwort')
+
+
+# ---------------------------------------------------------------- 30 · Flughäfen (OurAirports)
+def flughaefen():
+    p = lade('https://davidmegginson.github.io/ourairports-data/airports.csv', os.path.join(CACHE, 'airports.csv'), min_bytes=1_000_000)
+    if not p:
+        p = lade('https://ourairports.com/data/airports.csv', os.path.join(CACHE, 'airports.csv'), min_bytes=1_000_000, kopf=BROWSER)
+    if not p:
+        sys.exit('OurAirports nicht ladbar')
+    out = []
+    with open(p, encoding='utf-8', errors='replace') as f:
+        for r in csv.DictReader(f):
+            typ = r.get('type', '')
+            if typ not in ('large_airport', 'medium_airport', 'heliport') or (typ == 'heliport' and 'hospital' not in (r.get('name', '') + r.get('keywords', '')).lower()):
+                continue
+            try:
+                out.append([round(float(r['latitude_deg']), 4), round(float(r['longitude_deg']), 4), r['name'][:60], (r.get('iata_code') or '')[:3],
+                            {'large_airport': 'G', 'medium_airport': 'M', 'heliport': 'H'}[typ], r.get('municipality', '')[:30], r.get('iso_country', ''),
+                            1 if r.get('scheduled_service') == 'yes' else 0])
+            except (KeyError, ValueError):
+                pass
+    with gzip.open(os.path.join(OUT, 'flughaefen.json.gz'), 'wt', encoding='utf-8') as f:
+        json.dump({'format': 'MSFF2', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                   'felder': ['lat', 'lon', 'name', 'iata', 'typ (G groß, M mittel, H Klinik-Hubschrauberlandeplatz)', 'ort', 'land', 'linienflug'],
+                   'quelle': 'OurAirports (gemeinfrei)', 'flughaefen': out}, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(out), 'Flughäfen und Klinik-Landeplätze')
+
+
+# ---------------------------------------------------------------- 31 · LNG-Bunkerhäfen
+LNG_HAEFEN = [  # Name, Breite, Länge, Art (STS = Bunkerschiff, LKW, Terminal), Hinweis
+    ['Rotterdam', 51.90, 4.30, 'STS, LKW, Terminal', 'größter LNG-Bunkerhafen Europas'], ['Zeebrugge', 51.34, 3.20, 'STS, Terminal', ''],
+    ['Antwerpen', 51.27, 4.33, 'STS', ''], ['Amsterdam', 52.38, 4.90, 'STS, LKW', ''], ['Hamburg', 53.54, 9.95, 'LKW, STS', ''],
+    ['Bremerhaven', 53.55, 8.58, 'STS', ''], ['Wilhelmshaven', 53.52, 8.15, 'STS', ''], ['Brunsbüttel', 53.89, 9.14, 'STS', ''],
+    ['Rostock', 54.15, 12.10, 'STS', ''], ['Kiel', 54.32, 10.14, 'LKW', 'nur kleinere Mengen'], ['Göteborg', 57.70, 11.95, 'STS', ''],
+    ['Stockholm', 59.33, 18.10, 'STS', ''], ['Nynäshamn', 58.90, 17.96, 'STS, Terminal', ''], ['Helsinki', 60.15, 24.95, 'STS', ''],
+    ['Tallinn', 59.45, 24.76, 'STS', ''], ['Oslo', 59.90, 10.73, 'LKW', ''], ['Bergen', 60.40, 5.32, 'LKW, STS', ''],
+    ['Southampton', 50.90, -1.40, 'LKW, STS', ''], ['Barcelona', 41.35, 2.17, 'STS, LKW', ''], ['Valencia', 39.45, -0.32, 'LKW', ''],
+    ['Palma de Mallorca', 39.55, 2.63, 'LKW', ''], ['Málaga', 36.71, -4.42, 'LKW', ''], ['Gibraltar', 36.13, -5.35, 'STS, Terminal', ''],
+    ['Sines', 37.95, -8.87, 'LKW', ''], ['Las Palmas', 28.14, -15.42, 'LKW, STS', ''], ['Santa Cruz de Tenerife', 28.47, -16.24, 'LKW', ''],
+    ['Marseille', 43.33, 5.35, 'STS, LKW', ''], ['La Spezia', 44.10, 9.83, 'STS, LKW', ''], ['Genua', 44.41, 8.91, 'STS', 'seit 2025'],
+    ['Civitavecchia', 42.09, 11.79, 'STS', ''], ['Neapel', 40.84, 14.26, 'STS', 'seit 2026'], ['Port Canaveral', 28.41, -80.62, 'STS', ''],
+    ['Jacksonville', 30.40, -81.55, 'STS, LKW', ''], ['Port Everglades', 26.09, -80.12, 'STS, Land', ''], ['Miami', 25.77, -80.17, 'STS', ''],
+    ['Galveston', 29.31, -94.79, 'STS', ''], ['Vancouver', 49.29, -123.11, 'STS', 'seit 2024'], ['Roatán', 16.32, -86.53, 'STS', 'seit 2026'],
+    ['Singapur', 1.26, 103.82, 'STS, Terminal', 'größter LNG-Bunkerhafen weltweit'], ['Shanghai', 31.23, 121.49, 'STS', ''],
+    ['Yokohama', 35.45, 139.65, 'STS', ''], ['Busan', 35.10, 129.04, 'STS', ''], ['Abu Dhabi (Khalifa)', 24.80, 54.65, 'STS', ''],
+    ['Zhoushan', 30.00, 122.10, 'STS', ''], ['Ulsan', 35.50, 129.38, 'STS', ''],
+]
+
+
+def lng_bunker():
+    json.dump({'format': 'MSFL2', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'felder': ['name', 'lat', 'lon', 'art', 'hinweis'],
+               'hinweis': 'Vereinfachte Spieldaten, Stand Ende 2026 – nach Hafen- und Branchenmeldungen (SEA-LNG, Hafenbehörden); keine Garantie für Verfügbarkeit',
+               'haefen': LNG_HAEFEN}, open(os.path.join(OUT, 'lng_bunker.json'), 'w', encoding='utf-8'), ensure_ascii=False, separators=(',', ':'))
+    log('Fertig: lng_bunker.json mit', len(LNG_HAEFEN), 'Häfen')
+
+
 if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(CACHE, exist_ok=True)
@@ -1655,4 +2370,6 @@ if __name__ == '__main__':
     {'grundkarte': grundkarte, 'haefen': haefen, 'verkehr': verkehr, 'seezeichen': seezeichen, 'klima': klima,
      'hindernisse': hindernisse, 'wetter_tage': wetter_tage, 'landmarken': landmarken, 'zeitzonen': zeitzonen, 'feiertage': feiertage, 'tiefen': tiefen, 'hoehen': hoehen,
      'landbedeckung': landbedeckung, 'gebaeude': gebaeude, 'nachtlichter': nachtlichter, 'gezeiten': gezeiten, 'meereis': meereis,
-     'umweltzonen': umweltzonen, 'wale': wale, 'seegebiete': seegebiete}[was]()
+     'umweltzonen': umweltzonen, 'wale': wale, 'seegebiete': seegebiete,
+     'wasserfarbe': wasserfarbe, 'offshore': offshore, 'ortsnamen': ortsnamen, 'stuerme': stuerme, 'himmel': himmel, 'kabel': kabel,
+     'schiffstypen': schiffstypen, 'magnetfeld': magnetfeld, 'krankenhaeuser': krankenhaeuser, 'flughaefen': flughaefen, 'lng_bunker': lng_bunker}[was]()
