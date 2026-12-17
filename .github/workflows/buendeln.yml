@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       auswahl:
-        description: 'neu = 20 neue Regionen · alle = alle Regionen · weltdaten = alle Weltpakete · welt = alles · oder ein Regionsname'
+        description: 'neu = 20 neue Regionen · alle = alle Regionen · weltdaten = alle Weltpakete · welt = alles · oder Regionsnamen, durch Komma getrennt'
         required: true
         default: 'neu'
         type: string
@@ -29,4 +29,4 @@ jobs:
       - name: Pakete sammeln, zippen und hochladen
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 buendeln.py "${{ inputs.auswahl }}" "buendel-${{ inputs.auswahl }}-${{ github.run_number }}"
+        run: python3 buendeln.py "${{ inputs.auswahl }}" "buendel-${{ github.run_number }}"
