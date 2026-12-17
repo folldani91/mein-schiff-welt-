@@ -1,0 +1,32 @@
+name: Pakete bündeln
+
+on:
+  workflow_dispatch:
+    inputs:
+      auswahl:
+        description: 'neu = 20 neue Regionen · alle = alle Regionen · weltdaten = alle Weltpakete · welt = alles · oder ein Regionsname'
+        required: true
+        default: 'neu'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  buendeln:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Platz schaffen
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo mkdir -p /mnt/buendel && sudo chmod 777 /mnt/buendel || true
+          df -h . /mnt
+
+      - name: Dateien holen
+        uses: actions/checkout@v5
+
+      - name: Pakete sammeln, zippen und hochladen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 buendeln.py "${{ inputs.auswahl }}" "buendel-${{ inputs.auswahl }}-${{ github.run_number }}"
