@@ -20,7 +20,7 @@ def gh(*a, ok=True):
 
 
 def main():
-    was, tag = sys.argv[1], sys.argv[2]
+    was, tag = sys.argv[1].strip().lower(), sys.argv[2]  # iPad schreibt den ersten Buchstaben oft groß
     rel = json.loads(gh('release', 'list', '--limit', '500', '--json', 'tagName,createdAt').stdout or '[]')
     neueste = {}
     for r in sorted(rel, key=lambda x: x['createdAt']):
@@ -82,7 +82,7 @@ def main():
             print(bericht[-1], flush=True)
             os.remove(p)
     abschliessen()
-    open('buendel_inhalt.txt', 'w', encoding='utf-8').write('\n'.join(bericht) + '\n')
+    open('buendel_inhalt.txt', 'w', encoding='utf-8-sig').write('\n'.join(bericht) + '\n')
     gh('release', 'upload', tag, 'buendel_inhalt.txt', '--clobber')
     print('\n'.join(bericht))
 
