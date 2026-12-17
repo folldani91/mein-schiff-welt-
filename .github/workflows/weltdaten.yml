@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       paket:
-        description: 'Welches Weltpaket soll gebaut werden? (alle = alle Pakete gleichzeitig)'
+        description: 'Welches Weltpaket soll gebaut werden? (alle = alle Pakete, neue = die 8 neuen Pakete)'
         required: true
         default: 'alle'
         type: choice
         options:
           - alle
+          - neue
           - grundkarte
           - tiefen
           - hoehen
@@ -22,6 +23,14 @@ on:
           - wetter_tage
           - zeitzonen
           - feiertage
+          - landbedeckung
+          - gebaeude
+          - nachtlichter
+          - gezeiten
+          - meereis
+          - umweltzonen
+          - wale
+          - seegebiete
 
 permissions:
   contents: write
@@ -35,7 +44,9 @@ jobs:
       - id: p
         run: |
           if [ "${{ inputs.paket }}" = "alle" ]; then
-            echo 'liste=["grundkarte","tiefen","hoehen","haefen","verkehr","seezeichen","hindernisse","landmarken","klima","wetter_tage","zeitzonen","feiertage"]' >> "$GITHUB_OUTPUT"
+            echo 'liste=["grundkarte","tiefen","hoehen","haefen","verkehr","seezeichen","hindernisse","landmarken","klima","wetter_tage","zeitzonen","feiertage","landbedeckung","gebaeude","nachtlichter","gezeiten","meereis","umweltzonen","wale","seegebiete"]' >> "$GITHUB_OUTPUT"
+          elif [ "${{ inputs.paket }}" = "neue" ]; then
+            echo 'liste=["landbedeckung","gebaeude","nachtlichter","gezeiten","meereis","umweltzonen","wale","seegebiete"]' >> "$GITHUB_OUTPUT"
           else
             echo 'liste=["${{ inputs.paket }}"]' >> "$GITHUB_OUTPUT"
           fi
