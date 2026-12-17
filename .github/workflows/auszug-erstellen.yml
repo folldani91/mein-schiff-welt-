@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       region:
-        description: 'neu = alle 20 neuen Regionen · alle = jede gebaute Region · oder ein einzelner Regionsname'
+        description: 'neu = alle 20 neuen Regionen · alle = jede gebaute Region · oder Regionsnamen, durch Komma getrennt'
         required: true
         default: 'neu'
         type: string
@@ -38,7 +38,8 @@ jobs:
           elif [ "$W" = "neu" ]; then
             python3 -c "import json;print('\n'.join(json.load(open('regionen-neu.json'))))" > liste.txt
           else
-            echo "$W" > liste.txt
+            # ein Name oder mehrere, durch Komma oder Leerzeichen getrennt
+            echo "$W" | tr ', ' '\n\n' | sed '/^$/d' > liste.txt
           fi
           echo "Regionen:"; cat liste.txt
           echo "Davon gebaut:"; grep -Fxf gebaut.txt liste.txt || true
@@ -69,9 +70,10 @@ jobs:
       - name: Auszüge als Download bereitstellen
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: auszug-${{ inputs.region }}-${{ github.run_number }}
+          tag_name: auszug-${{ github.run_number }}
           name: Hafen-Auszüge ${{ inputs.region }} (Lauf ${{ github.run_number }})
           body: Nur die Gebiete um die Kreuzfahrthäfen – zum Prüfen der Liegeplätze. Nicht in regionen/ legen, sondern an Claude schicken (alle .dat-Dateien und auszuege_bericht.txt).
+          fail_on_unmatched_files: false
           files: |
             out/*.dat
             out/auszuege_bericht.txt
