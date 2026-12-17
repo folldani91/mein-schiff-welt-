@@ -267,27 +267,43 @@ def verkehr():
             break
     if not z:
         sys.exit('Verkehrsdichte nicht ladbar')
+    # Raster einmal entpacken und in 5°-Streifen lesen (viel schneller als Fenster für Fenster aus der ZIP)
     with zipfile.ZipFile(z) as zf:
-        tif = [n for n in zf.namelist() if n.lower().endswith('.tif')][0]
+        name = [n for n in zf.namelist() if n.lower().endswith('.tif')][0]
+        tif = os.path.join(CACHE, 'shipdensity.tif')
+        if not os.path.exists(tif) or os.path.getsize(tif) < 1000:
+            log('Entpacke', name)
+            with zf.open(name) as q, open(tif + '.teil', 'wb') as f:
+                while True:
+                    b = q.read(1 << 24)
+                    if not b:
+                        break
+                    f.write(b)
+            os.replace(tif + '.teil', tif)
     Z, B = 40, 5  # 0,025° Zellen, 5°-Blöcke
     N = Z * B
     index, blobs, pos = {}, [], 0
-    with rasterio.open('/vsizip/' + z + '/' + tif) as ds:
-        log('Raster', ds.width, 'x', ds.height, ds.bounds)
+    with rasterio.open(tif) as ds:
+        log('Raster', ds.width, 'x', ds.height, ds.bounds, ds.res)
         for r in range(180 // B):
             s = -90 + r * B
-            for c in range(360 // B):
-                w = -180 + c * B
-                win = from_bounds(w, s, w + B, s + B, ds.transform)
-                a = ds.read(1, window=win, out_shape=(N, N), resampling=Resampling.average, boundless=True, fill_value=0).astype(np.float64)[::-1, :]
+            band_p = os.path.join(CACHE, 'vk_band_%02d.npz' % r)
+            if os.path.exists(band_p):
+                band = np.load(band_p)['q']
+            else:
+                if time.time() - T0 > 5.1 * 3600:
+                    sys.exit('Zeitlimit erreicht – Zwischenstand gesichert, bitte „verkehr“ erneut starten (es geht dort weiter)')
+                win = from_bounds(-180, s, 180, s + B, ds.transform)
+                a = ds.read(1, window=win, out_shape=(N, 360 * Z), resampling=Resampling.average, boundless=True, fill_value=0).astype(np.float32)[::-1, :]
                 a[~np.isfinite(a)] = 0
                 a[a < 0] = 0
-                if a.max() < 1:
-                    continue
-                q = np.clip(np.round(np.log10(1 + a) * 32), 0, 255).astype(np.uint8)  # logarithmisch, 0–255
+                band = np.clip(np.round(np.log10(1 + a) * 32), 0, 255).astype(np.uint8)  # logarithmisch, 0–255
+                np.savez_compressed(band_p, q=band)
+            for c in range(360 // B):
+                q = band[:, c * N:(c + 1) * N]
                 if not q.any():
                     continue
-                gz = gzip.compress(q.tobytes(), 9)
+                gz = gzip.compress(np.ascontiguousarray(q).tobytes(), 9)
                 index['%d_%d' % (r, c)] = [pos, len(gz)]
                 blobs.append(gz)
                 pos += len(gz)
@@ -538,19 +554,28 @@ def wetter_tage():
 def landmarken():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from auszug import HAEFEN
-    pkt = sorted(set((round(a, 1), round(b, 1)) for a, b in HAEFEN))
+    # Häfen je 1°-Feld zu einer Abfrage zusammenfassen (weniger, aber größere Abfragen)
+    felder = {}
+    for a, b in HAEFEN:
+        felder.setdefault((math.floor(a), math.floor(b)), []).append((a, b))
+    pkt = sorted(felder.items())
     out, seen = [], set()
-    for i, (la, lo) in enumerate(pkt):
-        r = 0.3
-        bb = '%.2f,%.2f,%.2f,%.2f' % (la - r, lo - r / max(0.3, math.cos(math.radians(la))), la + r, lo + r / max(0.3, math.cos(math.radians(la))))
+    for i, (_, ps) in enumerate(pkt):
+        if time.time() - T0 > 5.1 * 3600:
+            sys.exit('Zeitlimit erreicht – Zwischenstand gesichert, bitte „landmarken“ erneut starten (es geht dort weiter)')
+        la0, la1 = min(p[0] for p in ps) - 0.25, max(p[0] for p in ps) + 0.25
+        dl = 0.25 / max(0.3, math.cos(math.radians((la0 + la1) / 2)))
+        lo0, lo1 = min(p[1] for p in ps) - dl, max(p[1] for p in ps) + dl
+        bb = '%.2f,%.2f,%.2f,%.2f' % (la0, lo0, la1, lo1)
         q = ('[out:json][timeout:180];('
              'nwr["man_made"~"^(lighthouse|tower|chimney|water_tower|windmill|crane|bridge|obelisk)$"]["name"](%s);'
              'nwr["man_made"~"^(tower|chimney)$"]["height"](%s);'
              'nwr["historic"~"^(castle|fort|monument|tower|city_gate)$"]["name"](%s);'
-             'nwr["building"~"^(cathedral|church|mosque|temple|basilica)$"]["name"](%s);'
+             'nwr["building"~"^(cathedral|basilica|mosque|temple)$"]["name"](%s);'
+             'nwr["building"="church"]["wikidata"](%s);'
              'nwr["tourism"="attraction"]["name"]["wikidata"](%s);'
-             ');out center tags qt;') % (bb, bb, bb, bb, bb)
-        j = overpass(q, 'lm_%d' % i)
+             ');out center tags qt;') % (bb, bb, bb, bb, bb, bb)
+        j = overpass(q, 'lm2_%d' % i)
         for e in j.get('elements', []):
             k = (e['type'], e['id'])
             if k in seen:
@@ -569,7 +594,7 @@ def landmarken():
             out.append([round(c['lat'], 5), round(c['lon'], 5), typ[:16], nm[:50], h, 1 if t.get('wikidata') else 0])
         if i % 25 == 0:
             log('Hafen', i, '/', len(pkt), '–', len(out), 'Landmarken')
-        time.sleep(2)
+        time.sleep(1)
     with gzip.open(os.path.join(OUT, 'landmarken.json.gz'), 'wt', encoding='utf-8') as f:
         json.dump({'format': 'MSFM', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'quelle': 'OpenStreetMap-Mitwirkende (ODbL)', 'landmarken': out}, f, ensure_ascii=False, separators=(',', ':'))
     log('Fertig:', len(out), 'Landmarken')
@@ -630,9 +655,15 @@ def feiertage():
     fe = {}
     for cc in laender:
         try:
-            try:
-                h = holidays.country_holidays(cc, years=jahre, language='de')
-            except Exception:
+            h = None
+            for sprache in ('de', 'en_US', 'en'):  # deutsch, sonst englisch statt Landesschrift
+                try:
+                    h = holidays.country_holidays(cc, years=jahre, language=sprache)
+                    if h is not None and len(h) and sprache in (getattr(h, 'supported_languages', ()) or (sprache,)):
+                        break
+                except Exception:
+                    h = None
+            if h is None:
                 h = holidays.country_holidays(cc, years=jahre)
             fe[cc] = {d.isoformat(): n for d, n in sorted(h.items())}
         except Exception as e:
