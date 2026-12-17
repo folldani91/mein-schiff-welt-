@@ -16,7 +16,7 @@ Weltdaten für TUI Cruises Kapitän – baut weltweite Zusatzpakete für den Ord
 
 Gemeinsames Paketformat (.dat):  4 Zeichen Kennung | uint32 Version | uint32 Kopflänge | JSON-Kopf | gzip-Blöcke
 """
-import csv, gzip, io, json, math, os, struct, sys, time, urllib.parse, urllib.request, zipfile
+import csv, gzip, io, json, math, os, struct, sys, time, urllib.error, urllib.parse, urllib.request, zipfile
 import numpy as np
 
 OUT = 'out'
@@ -551,53 +551,102 @@ def wetter_tage():
 
 
 # ---------------------------------------------------------------- 9 · Landmarken an den Revieren
+WD_KLASSEN = {  # Wikidata-Klasse -> Spieltyp, Mindestzahl Wikipedia-Sprachversionen
+    'Q39715': ('lighthouse', 1), 'Q2977': ('cathedral', 2), 'Q56242215': ('cathedral', 2), 'Q163687': ('basilica', 2),
+    'Q16970': ('church', 8), 'Q32815': ('mosque', 3), 'Q44539': ('temple', 3), 'Q842402': ('temple', 3), 'Q5393308': ('temple', 3),
+    'Q23413': ('castle', 2), 'Q57821': ('fort', 2), 'Q1785071': ('fort', 2),
+    'Q12280': ('bridge', 3), 'Q12570': ('bridge', 2), 'Q158218': ('bridge', 3),
+    'Q12518': ('tower', 3), 'Q11166728': ('tower', 2), 'Q11303': ('tower', 4), 'Q18142': ('tower', 4),
+    'Q4989906': ('monument', 3), 'Q179700': ('monument', 3), 'Q170980': ('obelisk', 2), 'Q82117': ('city_gate', 3),
+    'Q8502': ('mountain', 4), 'Q8072': ('volcano', 2), 'Q570116': ('attraction', 6),
+}
+
+
+def wd_sparql(q, name):
+    ziel = os.path.join(CACHE, 'wd_' + name + '.json')
+    if os.path.exists(ziel):
+        return json.load(open(ziel))
+    url = 'https://query.wikidata.org/sparql?' + urllib.parse.urlencode({'query': q, 'format': 'json'})
+    kopf = {'User-Agent': 'mein-schiff-welt/1.0 (https://github.com/folldani91/mein-schiff-welt-; GitHub Actions) Python-urllib',
+            'Accept': 'application/sparql-results+json'}
+    for v in range(5):
+        try:
+            j = json.loads(urllib.request.urlopen(urllib.request.Request(url, headers=kopf), timeout=90).read())
+            os.makedirs(CACHE, exist_ok=True)
+            json.dump(j, open(ziel, 'w'))
+            return j
+        except urllib.error.HTTPError as e:
+            warte = int(e.headers.get('Retry-After') or 0) or 10 * (v + 1)
+            log('  Wikidata', name, 'HTTP', e.code, '– warte', warte, 's')
+            time.sleep(min(warte, 120))
+        except Exception as e:
+            log('  Wikidata', name, 'Fehler:', e)
+            time.sleep(10 * (v + 1))
+    log('  Feld', name, 'übersprungen')
+    return None
+
+
 def landmarken():
+    """Landmarken rund um alle Häfen aus Wikidata (deutsche Namen, sonst englisch).
+    Overpass wird nicht mehr benutzt – die öffentlichen Server lehnen GitHub-Abfragen oft ab."""
+    import urllib.error  # noqa: F401
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from auszug import HAEFEN
-    # Häfen je 1°-Feld zu einer Abfrage zusammenfassen (weniger, aber größere Abfragen)
     felder = {}
     for a, b in HAEFEN:
         felder.setdefault((math.floor(a), math.floor(b)), []).append((a, b))
     pkt = sorted(felder.items())
-    out, seen = [], set()
+    werte = ' '.join('wd:' + k for k in WD_KLASSEN)
+    out, seen, fehl = [], set(), 0
     for i, (_, ps) in enumerate(pkt):
         if time.time() - T0 > 5.1 * 3600:
-            sys.exit('Zeitlimit erreicht – Zwischenstand gesichert, bitte „landmarken“ erneut starten (es geht dort weiter)')
-        la0, la1 = min(p[0] for p in ps) - 0.25, max(p[0] for p in ps) + 0.25
-        dl = 0.25 / max(0.3, math.cos(math.radians((la0 + la1) / 2)))
+            sys.exit('Zeitlimit erreicht – Zwischenstand gesichert, bitte „landmarken“ erneut starten')
+        la0, la1 = min(p[0] for p in ps) - 0.3, max(p[0] for p in ps) + 0.3
+        dl = 0.3 / max(0.3, math.cos(math.radians((la0 + la1) / 2)))
         lo0, lo1 = min(p[1] for p in ps) - dl, max(p[1] for p in ps) + dl
-        bb = '%.2f,%.2f,%.2f,%.2f' % (la0, lo0, la1, lo1)
-        q = ('[out:json][timeout:180];('
-             'nwr["man_made"~"^(lighthouse|tower|chimney|water_tower|windmill|crane|bridge|obelisk)$"]["name"](%s);'
-             'nwr["man_made"~"^(tower|chimney)$"]["height"](%s);'
-             'nwr["historic"~"^(castle|fort|monument|tower|city_gate)$"]["name"](%s);'
-             'nwr["building"~"^(cathedral|basilica|mosque|temple)$"]["name"](%s);'
-             'nwr["building"="church"]["wikidata"](%s);'
-             'nwr["tourism"="attraction"]["name"]["wikidata"](%s);'
-             ');out center tags qt;') % (bb, bb, bb, bb, bb, bb)
-        j = overpass(q, 'lm2_%d' % i)
-        for e in j.get('elements', []):
-            k = (e['type'], e['id'])
-            if k in seen:
+        q = ('SELECT ?i ?iLabel ?c ?k ?sl ?h ?el WHERE {'
+             ' SERVICE wikibase:box { ?i wdt:P625 ?c .'
+             ' bd:serviceParam wikibase:cornerSouthWest "Point(%.3f %.3f)"^^geo:wktLiteral .'
+             ' bd:serviceParam wikibase:cornerNorthEast "Point(%.3f %.3f)"^^geo:wktLiteral . }'
+             ' VALUES ?k { %s } ?i wdt:P31 ?k . ?i wikibase:sitelinks ?sl . FILTER(?sl >= 1)'
+             ' OPTIONAL { ?i wdt:P2048 ?h } OPTIONAL { ?i wdt:P2044 ?el }'
+             ' SERVICE wikibase:label { bd:serviceParam wikibase:language "de,en,mul". } }') % (lo0, la0, lo1, la1, werte)
+        j = wd_sparql(q, 'lm_%d_%d' % (math.floor(ps[0][0]), math.floor(ps[0][1])))
+        if j is None:
+            fehl += 1
+            continue
+        for r in j['results']['bindings']:
+            qid = r['i']['value'].rsplit('/', 1)[-1]
+            typ, mind = WD_KLASSEN.get(r['k']['value'].rsplit('/', 1)[-1], ('attraction', 9))
+            sl = int(r['sl']['value'])
+            name = r.get('iLabel', {}).get('value', '')
+            if qid in seen or sl < mind or not name or name == qid:
                 continue
-            seen.add(k)
-            t = e.get('tags', {})
-            c = e.get('center') or e
-            if 'lat' not in c:
-                continue
-            typ = t.get('man_made') or t.get('historic') or t.get('building') or t.get('tourism') or ''
+            m = r['c']['value'].replace('Point(', '').replace(')', '').split()
             try:
-                h = round(float(str(t.get('height', '')).replace('m', '').split(';')[0]))
-            except ValueError:
+                lon, lat = float(m[0]), float(m[1])
+            except (ValueError, IndexError):
+                continue
+            seen.add(qid)
+            h = None
+            for f in ('h', 'el') if typ not in ('mountain', 'volcano') else ('el', 'h'):
+                try:
+                    h = round(float(r[f]['value']))
+                    break
+                except (KeyError, ValueError):
+                    pass
+            if h is not None and not (1 <= h <= 9000):
                 h = None
-            nm = t.get('name:de') or t.get('name') or ''
-            out.append([round(c['lat'], 5), round(c['lon'], 5), typ[:16], nm[:50], h, 1 if t.get('wikidata') else 0])
-        if i % 25 == 0:
-            log('Hafen', i, '/', len(pkt), '–', len(out), 'Landmarken')
-        time.sleep(1)
+            out.append([round(lat, 5), round(lon, 5), typ, name[:50], h, 1])
+        if i % 20 == 0:
+            log('Feld', i, '/', len(pkt), '–', len(out), 'Landmarken')
+        time.sleep(1.2)
+    if fehl > len(pkt) // 4:
+        sys.exit('Zu viele Felder ohne Antwort von Wikidata (%d von %d) – bitte später erneut starten, bisherige Felder bleiben gespeichert' % (fehl, len(pkt)))
     with gzip.open(os.path.join(OUT, 'landmarken.json.gz'), 'wt', encoding='utf-8') as f:
-        json.dump({'format': 'MSFM', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'quelle': 'OpenStreetMap-Mitwirkende (ODbL)', 'landmarken': out}, f, ensure_ascii=False, separators=(',', ':'))
-    log('Fertig:', len(out), 'Landmarken')
+        json.dump({'format': 'MSFM', 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                   'quelle': 'Wikidata (CC0)', 'landmarken': out}, f, ensure_ascii=False, separators=(',', ':'))
+    log('Fertig:', len(out), 'Landmarken,', fehl, 'Felder ohne Antwort')
 
 
 # ---------------------------------------------------------------- 11 · Zeitzonen und Feiertage
