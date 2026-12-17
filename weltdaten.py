@@ -11,6 +11,8 @@ Weltdaten für TUI Cruises Kapitän – baut weltweite Zusatzpakete für den Ord
   python weltdaten.py landmarken   -> out/landmarken.json.gz   Landmarken rund um alle Häfen (OpenStreetMap)
   python weltdaten.py zeitzonen    -> out/zeitzonen.dat        Zeitzonen an Land und auf See
   python weltdaten.py feiertage    -> out/feiertage.json       Feiertage 2026–2035 der Hafenländer
+  python weltdaten.py tiefen       -> out/tiefen_welt.dat      Wassertiefen weltweit (ETOPO 2022 / GEBCO, 1 Bogenminute)
+  python weltdaten.py hoehen       -> out/hoehen_welt.dat      Küstenhöhen zwischen den Regionen (Copernicus DEM GLO-90, ≈ 460 m)
 
 Gemeinsames Paketformat (.dat):  4 Zeichen Kennung | uint32 Version | uint32 Kopflänge | JSON-Kopf | gzip-Blöcke
 """
@@ -640,9 +642,133 @@ def feiertage():
     log('Fertig:', len(hp), 'Hafenpunkte,', len(fe), 'Länder')
 
 
+# ---------------------------------------------------------------- Tiefen · weltweite Wassertiefen (wie tiefen_welt.py)
+def tiefen():
+    import rasterio
+    from rasterio.windows import from_bounds
+    from rasterio.enums import Resampling
+    tif = None
+    for u in ['https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO2022/data/60s/60s_surface_elev_gtif/ETOPO_2022_v1_60s_N90W180_surface.tif',
+              'https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO2022/data/60s/60s_bed_elev_gtif/ETOPO_2022_v1_60s_N90W180_bed.tif']:
+        tif = lade(u, os.path.join(CACHE, 'etopo_60s.tif'), min_bytes=100_000_000)
+        if tif:
+            break
+    if not tif:
+        sys.exit('ETOPO-Daten nicht ladbar')
+    B, N = 5, 300
+    blobs, index, pos = [], {}, 0
+    with rasterio.open(tif) as ds:
+        for r in range(180 // B):
+            s0 = -90 + r * B
+            for c in range(360 // B):
+                w = -180 + c * B
+                z = ds.read(1, window=from_bounds(w, s0, w + B, s0 + B, ds.transform), out_shape=(N, N), resampling=Resampling.bilinear, boundless=True, fill_value=1).astype(np.float32)[::-1, :]
+                d = np.clip(-z, 0, 11000)
+                d[z >= 0] = 0
+                if not (d > 0).any():
+                    continue
+                d = np.round(d).astype(np.int32)
+                dd = np.empty_like(d)
+                dd[:, 0] = d[:, 0]
+                dd[:, 1:] = d[:, 1:] - d[:, :-1]
+                gz = gzip.compress(dd.astype('<i2').tobytes(), 9)
+                index['%d_%d' % (r, c)] = [pos, len(gz)]
+                blobs.append(gz)
+                pos += len(gz)
+            log('Breitenband', s0, '–', len(index), 'Blöcke,', round(pos / 1048576, 1), 'MB')
+    schreibe_paket(os.path.join(OUT, 'tiefen_welt.dat'), 'MSFD',
+                   {'format': 'MSFD', 'version': 1, 'name': 'Weltweite Wassertiefen', 'zellen_pro_grad': 60, 'block': B, 'blocks': index,
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['NOAA NCEI ETOPO 2022 (60 Bogensekunden), enthält GEBCO 2022']}, blobs)
+
+
+# ---------------------------------------------------------------- 5 · Höhenmodell der Küsten zwischen den Regionen
+def hoehen():
+    import shapely
+    import rasterio
+    from pyogrio.raw import read as ogr_read
+    from rasterio.features import rasterize
+    from rasterio.transform import from_bounds
+    from rasterio.enums import Resampling
+    from concurrent.futures import ThreadPoolExecutor
+    os.environ.setdefault('GDAL_DISABLE_READDIR_ON_OPEN', 'EMPTY_DIR')
+    os.environ.setdefault('CPL_VSIL_CURL_ALLOWED_EXTENSIONS', '.tif')
+    os.environ.setdefault('GDAL_HTTP_MAX_RETRY', '4')
+    os.environ.setdefault('GDAL_HTTP_RETRY_DELAY', '2')
+    Z = 240  # ≈ 460 m
+    # Gebiete der Regionspakete auslassen (dort gibt es schon genauere Höhen)
+    hier = os.path.dirname(os.path.abspath(__file__))
+    regs = []
+    for f in sorted(os.listdir(hier)):
+        if f.startswith('regionen') and f.endswith('.json'):
+            try:
+                regs += [v['bbox'] for v in json.load(open(os.path.join(hier, f), encoding='utf-8')).values()]
+            except Exception:
+                pass
+    drin = lambda la, lo: any(b[0] <= lo and lo + 1 <= b[2] and b[1] <= la and la + 1 <= b[3] for b in regs)
+    z = lade('https://osmdata.openstreetmap.de/download/land-polygons-split-4326.zip', os.path.join(CACHE, 'land-polygons-split-4326.zip'), min_bytes=100_000_000)
+    with zipfile.ZipFile(z) as zf:
+        shp = [n for n in zf.namelist() if n.endswith('.shp')][0]
+    log('Lese Land-Polygone …')
+    geoms = shapely.from_wkb(ogr_read('/vsizip/' + z + '/' + shp, read_geometry=True)[2])
+    tree = shapely.STRtree(geoms)
+    kueste = []
+    for la in range(-60, 84):
+        for lo in range(-180, 180):
+            if drin(la, lo):
+                continue
+            ids = tree.query(shapely.box(lo, la, lo + 1, la + 1), predicate='intersects')
+            if len(ids) == 0:
+                continue
+            m = rasterize([(geoms[i], 1) for i in ids], out_shape=(32, 32), transform=from_bounds(lo, la, lo + 1, la + 1, 32, 32), fill=0, dtype='uint8')
+            if 0 < m.sum() < 1024:
+                kueste.append((la, lo))
+    log(len(kueste), 'Küstenkacheln außerhalb der Regionen (Regionen:', len(regs), ')')
+    del geoms, tree
+
+    def name(la, lo):
+        return 'Copernicus_DSM_COG_30_%s%02d_00_%s%03d_00_DEM' % ('N' if la >= 0 else 'S', abs(la), 'E' if lo >= 0 else 'W', abs(lo))
+
+    def eine(t):
+        la, lo = t
+        n = name(la, lo)
+        url = '/vsicurl/https://copernicus-dem-90m.s3.amazonaws.com/%s/%s.tif' % (n, n)
+        for v in range(3):
+            try:
+                with rasterio.open(url) as ds:
+                    a = ds.read(1, out_shape=(Z, Z), resampling=Resampling.average).astype(np.float32)[::-1, :]
+                a[~np.isfinite(a)] = 0
+                a = np.clip(np.round(a), -100, 9000).astype(np.int32)
+                if a.max() <= 2:
+                    return t, None
+                d = np.empty_like(a)
+                d[:, 0] = a[:, 0]
+                d[:, 1:] = a[:, 1:] - a[:, :-1]
+                return t, gzip.compress(d.astype('<i2').tobytes(), 9)
+            except Exception as e:
+                if 'not recognized' in str(e) or '404' in str(e) or 'does not exist' in str(e):
+                    return t, None
+                time.sleep(3 * (v + 1))
+        return t, None
+    index, blobs, pos = {}, [], 0
+    with ThreadPoolExecutor(12) as ex:
+        for k, (t, gz) in enumerate(ex.map(eine, kueste)):
+            if gz:
+                index['%d_%d' % (t[0] + 90, t[1] + 180)] = [pos, len(gz)]
+                blobs.append(gz)
+                pos += len(gz)
+            if k % 250 == 0:
+                log(k, '/', len(kueste), 'Kacheln –', len(index), 'mit Höhen,', round(pos / 1048576, 1), 'MB')
+            if time.time() - T0 > 5.4 * 3600:
+                log('Zeitlimit – Paket wird mit den bisherigen Kacheln geschrieben')
+                break
+    schreibe_paket(os.path.join(OUT, 'hoehen_welt.dat'), 'MSFE',
+                   {'format': 'MSFE', 'name': 'Küstenhöhen zwischen den Regionen', 'zellen_pro_grad': Z, 'blocks': index, 'skala': 'Meter, zeilenweise differenzkodiert, Süd->Nord',
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['Copernicus DEM GLO-90 (ESA / Copernicus-Programm)']}, blobs)
+
+
 if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(CACHE, exist_ok=True)
     was = sys.argv[1] if len(sys.argv) > 1 else ''
     {'grundkarte': grundkarte, 'haefen': haefen, 'verkehr': verkehr, 'seezeichen': seezeichen, 'klima': klima,
-     'hindernisse': hindernisse, 'wetter_tage': wetter_tage, 'landmarken': landmarken, 'zeitzonen': zeitzonen, 'feiertage': feiertage}[was]()
+     'hindernisse': hindernisse, 'wetter_tage': wetter_tage, 'landmarken': landmarken, 'zeitzonen': zeitzonen, 'feiertage': feiertage, 'tiefen': tiefen, 'hoehen': hoehen}[was]()
