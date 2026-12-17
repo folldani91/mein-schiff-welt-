@@ -1,0 +1,77 @@
+name: Auszug erstellen
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: 'neu = alle 20 neuen Regionen · alle = jede gebaute Region · oder ein einzelner Regionsname'
+        required: true
+        default: 'neu'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  auszug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Platz schaffen
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h .
+
+      - name: Dateien holen
+        uses: actions/checkout@v5
+
+      - name: Regionen bestimmen
+        id: liste
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          W="${{ inputs.region }}"
+          # alle gebauten Regionen aus den Release-Namen welt-<region>-<lauf>
+          gh release list --limit 500 --json tagName --jq '.[].tagName' | grep '^welt-' | sed -E 's/^welt-(.*)-[0-9]+$/\1/' | sort -u > gebaut.txt
+          if [ "$W" = "alle" ]; then
+            cp gebaut.txt liste.txt
+          elif [ "$W" = "neu" ]; then
+            python3 -c "import json;print('\n'.join(json.load(open('regionen-neu.json'))))" > liste.txt
+          else
+            echo "$W" > liste.txt
+          fi
+          echo "Regionen:"; cat liste.txt
+          echo "Davon gebaut:"; grep -Fxf gebaut.txt liste.txt || true
+          echo "Noch nicht gebaut:"; grep -Fvxf gebaut.txt liste.txt || true
+
+      - name: Häfen aus jeder Region herausschneiden
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out
+          echo "Auszüge vom $(date -u '+%d.%m.%Y %H:%M') UTC" > out/auszuege_bericht.txt
+          while read R; do
+            [ -z "$R" ] && continue
+            TAG=$(gh release list --limit 500 --json tagName,createdAt --jq "[.[] | select(.tagName | test(\"^welt-${R}-[0-9]+\$\"))] | sort_by(.createdAt) | last | .tagName")
+            if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then echo "– $R: noch nicht gebaut" | tee -a out/auszuege_bericht.txt; continue; fi
+            echo "== $R ($TAG)"
+            rm -rf paket && mkdir paket
+            if ! gh release download "$TAG" -p "${R}.dat" -D paket; then echo "– $R: Download fehlgeschlagen" | tee -a out/auszuege_bericht.txt; continue; fi
+            if python3 auszug.py "paket/${R}.dat" "out/${R}_auszug.dat" > log.txt 2>&1; then
+              echo "✔ $R ($TAG): $(tail -1 log.txt)" | tee -a out/auszuege_bericht.txt
+            else
+              echo "✘ $R ($TAG): $(tail -1 log.txt)" | tee -a out/auszuege_bericht.txt
+            fi
+            rm -rf paket
+          done < liste.txt
+          ls -la out
+
+      - name: Auszüge als Download bereitstellen
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: auszug-${{ inputs.region }}-${{ github.run_number }}
+          name: Hafen-Auszüge ${{ inputs.region }} (Lauf ${{ github.run_number }})
+          body: Nur die Gebiete um die Kreuzfahrthäfen – zum Prüfen der Liegeplätze. Nicht in regionen/ legen, sondern an Claude schicken (alle .dat-Dateien und auszuege_bericht.txt).
+          files: |
+            out/*.dat
+            out/auszuege_bericht.txt
