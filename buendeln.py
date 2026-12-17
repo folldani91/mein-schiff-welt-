@@ -35,8 +35,8 @@ def main():
         wahl = [k for k in neueste if k[0] == 'weltdaten']
     elif was == 'welt':
         wahl = list(neueste)
-    else:
-        wahl = [('welt', was)]
+    else:  # ein Name oder mehrere, durch Komma oder Leerzeichen getrennt
+        wahl = [('weltdaten' if ('weltdaten', x) in neueste and ('welt', x) not in neueste else 'welt', x) for x in re.split(r'[,\s]+', was) if x]
     os.makedirs(ARBEIT, exist_ok=True)
     gh('release', 'create', tag, '--title', 'Paket-Bündel %s' % was,
        '--notes', 'Alle gewählten Pakete in ZIP-Dateien. Auf dem iPad in der Dateien-App antippen – sie entpacken sich – und die .dat/.json-Dateien in den Ordner regionen/ legen.')
@@ -75,7 +75,7 @@ def main():
                 abschliessen()
             if z is None:
                 teil += 1
-                z = zipfile.ZipFile(os.path.join(ARBEIT, 'pakete_%s_teil%d.zip' % (was, teil)), 'w', zipfile.ZIP_STORED, allowZip64=True)
+                z = zipfile.ZipFile(os.path.join(ARBEIT, 'pakete_%s_teil%d.zip' % (re.sub(r'[^a-z0-9_]+', '_', was.lower())[:40] or 'auswahl', teil)), 'w', zipfile.ZIP_STORED, allowZip64=True)
             z.write(p, f)
             groesse += s
             bericht.append('✔ %s (%s): %s, %d MB → Teil %d' % (name, t, f, s // 1048576, teil))
