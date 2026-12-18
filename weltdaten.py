@@ -1832,6 +1832,7 @@ def erddap_info(server, ds):
 
 def wasserfarbe():
     import netCDF4
+    nur_ipv4()  # GitHub-Runner haben kein IPv6 – sonst „Network is unreachable“
     Z = 4  # 0,25°
     felder = None
     quelle = None
@@ -1866,8 +1867,11 @@ def wasserfarbe():
                 if not os.path.exists(ziel):
                     zt = '[(%d-%02d-15T00:00:00Z)]' % (jahr, m)
                     sel = ''.join(zt if a is None else a for a in sel_achsen)
-                    url = server + ds + '.nc?' + var + urllib.parse.quote(sel, safe='():[],.-TZ')
-                    if not lade(url, ziel, versuche=2, min_bytes=100_000, kopf=BROWSER):
+                    # ERDDAP verlangt eine vollständig prozentkodierte Abfrage (eckige Klammern sonst Fehler 404/400)
+                    urls = [server + ds + '.nc?' + urllib.parse.quote(var + sel, safe=''),
+                            server + ds + '.nc?' + var + urllib.parse.quote(sel, safe='():,.-TZ'),
+                            server + ds + '.nc?' + var + sel]
+                    if not any(lade(u, ziel, versuche=2, min_bytes=100_000, kopf=BROWSER) for u in urls):
                         raise IOError('Monat %d nicht ladbar' % m)
                 d = netCDF4.Dataset(ziel)
                 a = np.ma.filled(d.variables[var][:].astype(np.float32), np.nan).squeeze()
