@@ -1095,10 +1095,7 @@ def gebaeude():
 
 
 # ---------------------------------------------------------------- 15 · Nachtlichter (NASA Black Marble)
-NACHT_URLS = ['https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
-              'https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_3km_geo.tif',
-              'https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/79000/79765/dnb_land_ocean_ice.2012.13500x6750_geo.tif',
-              'https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
+NACHT_URLS = ['https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
               'https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_geo.tif',
               'https://eoimages.gsfc.nasa.gov/images/imagerecords/79000/79765/dnb_land_ocean_ice.2012.13500x6750_geo.tif']
 
@@ -1115,28 +1112,13 @@ def nacht_bloecke(a, Z, B):
     return out
 
 
-def nur_ipv4():
-    """Manche Server sind von GitHub aus nur über IPv4 erreichbar ("Network is unreachable" bei IPv6)."""
-    import socket
-    if getattr(socket, '_nur_v4', False):
-        return
-    orig = socket.getaddrinfo
-
-    def v4(*a, **k):
-        r = orig(*a, **k)
-        return [x for x in r if x[0] == socket.AF_INET] or r
-    socket.getaddrinfo = v4
-    socket._nur_v4 = True
-
-
 def nachtlichter():
-    nur_ipv4()
     import rasterio
     from rasterio.enums import Resampling
     Z, B = 40, 5
     a = None
     for u in NACHT_URLS:
-        p = lade(u, os.path.join(CACHE, os.path.basename(u)), versuche=2, min_bytes=5_000_000, kopf=BROWSER)
+        p = lade(u, os.path.join(CACHE, os.path.basename(u)), min_bytes=5_000_000, kopf=BROWSER)
         if not p:
             continue
         try:
@@ -1225,50 +1207,22 @@ def gezeiten():
     if not z:
         sys.exit('EOT20-Gezeitenmodell nicht ladbar (SEANOE)')
     import re
-    # alle .nc-Dateien finden – auch in Zip-Archiven innerhalb des Archivs
-    nc = {}
-
-    def durchsuchen(pfad, tiefe=0):
-        with zipfile.ZipFile(pfad) as zf:
-            namen = zf.namelist()
-            if tiefe == 0:
-                log('Archiv enthält', len(namen), 'Einträge, z. B.:', ', '.join(namen[:12]))
-            for n in namen:
-                nl = n.lower()
-                if nl.endswith('.zip') and tiefe < 2:
-                    ziel = os.path.join(CACHE, 'eot_innen_' + os.path.basename(n))
-                    if not os.path.exists(ziel):
-                        with zf.open(n) as q, open(ziel + '.teil', 'wb') as d:
-                            while True:
-                                bb = q.read(1 << 24)
-                                if not bb:
-                                    break
-                                d.write(bb)
-                        os.replace(ziel + '.teil', ziel)
-                    durchsuchen(ziel, tiefe + 1)
-                elif nl.endswith('.nc') and 'load' not in nl:
-                    base = os.path.basename(nl)
-                    for k in GEZ_KONST:
-                        kl = k.lower()
-                        if re.match(r'^%s([_.\-]|$)' % kl, base) or re.search(r'[_\-]%s[_.\-]' % kl, base):
-                            gut = 2 if 'ocean' in nl else 1
-                            if k not in nc or gut > nc[k][2]:
-                                nc[k] = (pfad, n, gut)
-    durchsuchen(z)
-    log('Gefundene Konstanten:', ', '.join('%s=%s' % (k, os.path.basename(v[1])) for k, v in sorted(nc.items())))
-    F = {}
-    for k in GEZ_KONST:
-        if k not in nc:
-            sys.exit('Gezeitenkonstante %s fehlt im EOT20-Archiv' % k)
-        ziel = os.path.join(CACHE, 'eot_' + k + '.nc')
-        if not os.path.exists(ziel):
-            with zipfile.ZipFile(nc[k][0]) as zf, zf.open(nc[k][1]) as q, open(ziel, 'wb') as d:
-                while True:
-                    bb = q.read(1 << 22)
-                    if not bb:
-                        break
-                    d.write(bb)
-        F[k] = ziel
+    with zipfile.ZipFile(z) as zf:
+        namen = [n for n in zf.namelist() if n.lower().endswith('.nc') and 'ocean' in n.lower()]
+        F = {}
+        for k in GEZ_KONST:
+            m = [n for n in namen if re.search(r'(^|/)%s_' % k, n, re.I)]
+            if not m:
+                sys.exit('Gezeitenkonstante %s fehlt im EOT20-Archiv' % k)
+            ziel = os.path.join(CACHE, 'eot_' + k + '.nc')
+            if not os.path.exists(ziel):
+                with zf.open(m[0]) as s, open(ziel, 'wb') as d:
+                    while True:
+                        b = s.read(1 << 22)
+                        if not b:
+                            break
+                        d.write(b)
+            F[k] = ziel
     gitter = {}
     for k in GEZ_KONST:
         ds = netCDF4.Dataset(F[k])

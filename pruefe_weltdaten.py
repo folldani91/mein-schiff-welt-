@@ -26,7 +26,10 @@ PAKETE = {'grundkarte': 'welt_kueste.dat', 'tiefen': 'tiefen_welt.dat', 'hoehen'
           'haefen': 'welthaefen.json', 'seezeichen': 'seezeichen_welt.json.gz', 'hindernisse': 'hindernisse_welt.json.gz', 'landmarken': 'landmarken.json.gz',
           'klima': 'klima_welt.dat', 'wetter_tage': 'wetter_tage.dat', 'zeitzonen': 'zeitzonen.dat', 'feiertage': 'feiertage.json',
           'landbedeckung': 'landbedeckung.dat', 'gebaeude': 'gebaeude.dat', 'nachtlichter': 'nachtlichter.dat', 'gezeiten': 'gezeiten.dat',
-          'meereis': 'meereis.dat', 'umweltzonen': 'umweltzonen.dat', 'wale': 'wale.json.gz', 'seegebiete': 'seegebiete.json'}
+          'meereis': 'meereis.dat', 'umweltzonen': 'umweltzonen.dat', 'wale': 'wale.json.gz', 'seegebiete': 'seegebiete.json',
+          'wasserfarbe': 'wasserfarbe.dat', 'offshore': 'offshore.json.gz', 'ortsnamen': 'ortsnamen.json.gz', 'stuerme': 'stuerme.json.gz', 'himmel': 'himmel.dat',
+          'kabel': 'kabel.json.gz', 'schiffstypen': 'schiffstypen.dat', 'magnetfeld': 'magnetfeld.json.gz', 'krankenhaeuser': 'krankenhaeuser.json.gz',
+          'flughaefen': 'flughaefen.json.gz', 'lng_bunker': 'lng_bunker.json'}
 EIN_GRAD = ('MSFL', 'MSFE', 'MSFC', 'MSFB')
 LC_NAMEN = {1: 'Wald', 2: 'Gebüsch', 3: 'Gras', 4: 'Acker', 5: 'Siedlung', 6: 'kahl', 7: 'Eis', 8: 'Wasser', 9: 'Feucht', 10: 'Mangrove', 11: 'Moos'}
 
@@ -140,6 +143,10 @@ def pruefe_blockpaket(paket, p):
                 Z = H['zellen_pro_grad']
                 a = np.frombuffer(u, np.uint8).reshape(3, Z, Z)
                 werte.append('%d %% bebaut, bis %d m' % (round(a[0].max() / 2.5), a[2].max()))
+            elif mag == 'MSFY':
+                n = len(H.get('typen', []))
+                a = np.frombuffer(u, np.uint8).reshape(n, -1)
+                werte.append('/'.join(str(int(x)) for x in a.max(axis=1)))
             elif mag == 'MSFG':
                 a = np.frombuffer(u, '<u2')[:1600]
                 v = a[a < 65535]
@@ -152,10 +159,10 @@ def pruefe_blockpaket(paket, p):
     if werte:
         txt = {'MSFL': 'Landanteil je Testblock', 'MSFD': 'größte Tiefe (m) je Testblock', 'MSFE': 'größte Höhe (m) je Testblock', 'MSFV': 'stärkster Verkehr (0–255) je Testblock'}.get(mag, 'Werte')
         txt = {'MSFC': 'vorherrschende Landbedeckung je Testblock', 'MSFB': 'Bebauung je Testblock', 'MSFN': 'hellstes Licht (0–255) je Testblock',
-               'MSFG': 'größte M2-Amplitude (m) je Testblock'}.get(mag, txt)
+               'MSFG': 'größte M2-Amplitude (m) je Testblock', 'MSFY': 'stärkster Verkehr je Typ (%s) je Testblock' % '/'.join(H.get('typen', []))}.get(mag, txt)
         b('  ' + txt + ':', ', '.join(str(round(float(w), 2)) if not isinstance(w, str) else w for w in werte[:30]))
     erwart = {'MSFL': (5000, 80000), 'MSFD': (1500, 2600), 'MSFE': (2000, 40000), 'MSFV': (500, 2600), 'MSFC': (3000, 8000), 'MSFB': (1500, 8000),
-              'MSFN': (300, 2000), 'MSFG': (1500, 2600)}.get(mag)
+              'MSFN': (300, 2000), 'MSFG': (1500, 2600), 'MSFY': (500, 2600)}.get(mag)
     if erwart and not (erwart[0] <= n <= erwart[1]):
         b('  ⚠ Blockanzahl ungewöhnlich (erwartet etwa %d–%d)' % erwart)
     if os.path.getsize(p) > MAX_GANZ:
@@ -243,6 +250,30 @@ def pruefe_umweltzonen(p):
     os.replace(p, os.path.join(OUT, os.path.basename(p)))
 
 
+def pruefe_monatsraster(p, paket):
+    mag, H, base = lies_paket(p)
+    if paket == 'wasserfarbe':
+        W, Hh, Z = H['breite'], H['hoehe'], H['zellen_pro_grad']
+        for m in (0, 6):
+            a = np.frombuffer(gzip.decompress(blob(p, base, H['monate'][m])), np.uint8).reshape(Hh, W)
+            v = a[a < 255]
+            b('  %s: %d Meereszellen mit Daten, Chlorophyll Median %.2f mg/m³' % (['Januar', '', '', '', '', '', 'Juli'][m], v.size, 10 ** (np.median(v) / 250 * 3.5 - 2) if v.size else 0))
+        a = np.frombuffer(gzip.decompress(blob(p, base, H['monate'][6])), np.uint8).reshape(Hh, W)
+        for n, la, lo in [('Ostsee', 55.5, 16.0), ('Nordsee', 55.0, 3.0), ('Karibik', 15.0, -70.0), ('Mittelmeer', 35.0, 18.0), ('Sargassosee', 28.0, -60.0), ('Rotes Meer', 22.0, 38.0)]:
+            q = a[int((la + 90) * Z), int((lo + 180) * Z)]
+            b('    %-12s Juli: %s' % (n, 'keine Daten' if q == 255 else '%.2f mg/m³' % (10 ** (q / 250 * 3.5 - 2))))
+    else:
+        for k, e in H['felder'].items():
+            a = np.frombuffer(gzip.decompress(blob(p, base, e)), np.uint8).reshape(12, 180, 360)
+            v = a[a < 255]
+            b('  %-9s Min %d · Mittel %.1f · Max %d' % (k, v.min(), v.mean(), v.max()))
+        for n, la, lo in [('Neufundland', 46.5, -50.0), ('Ärmelkanal', 50.0, -2.0), ('Karibik', 15.0, -70.0), ('Singapur', 1.2, 103.8)]:
+            i, k = int(la + 90), int(lo + 180)
+            z = {kk: np.frombuffer(gzip.decompress(blob(p, base, e)), np.uint8).reshape(12, 180, 360)[6, i, k] for kk, e in H['felder'].items()}
+            b('    %-12s Juli: %s' % (n, ', '.join('%s %d' % kv for kv in z.items())))
+    os.replace(p, os.path.join(OUT, os.path.basename(p)))
+
+
 def lies_json(p):
     raw = open(p, 'rb').read()
     if raw[:2] == b'\x1f\x8b':
@@ -281,6 +312,47 @@ def pruefe_json(paket, p):
             b('    %-16s %6d Sichtungen in %4d Feldern, meist bei %s' % (art, sum(sum(v) for v in z.values()), len(z),
                                                                          ' / '.join('%d°%s %d°%s' % (abs(int(k.split('_')[0]) - 90), 'N' if int(k.split('_')[0]) >= 90 else 'S',
                                                                                                      abs(int(k.split('_')[1]) - 180), 'O' if int(k.split('_')[1]) >= 180 else 'W') for k, _ in top)))
+    elif paket == 'offshore':
+        L = J['bauwerke']
+        b('  %d Bauwerke: %d Windparks, %d Plattformen (EMODnet %d, Wikidata %d)' % (len(L), sum(1 for x in L if x[2] == 'wind'), sum(1 for x in L if x[2] != 'wind'),
+                                                                                sum(1 for x in L if x[6] == 'emodnet'), sum(1 for x in L if x[6] == 'wd')))
+        b('    Nordsee/Ostsee z. B.: ' + ', '.join(x[3] for x in L if 50 < x[0] < 58 and 0 < x[1] < 15 and x[2] == 'wind')[:300])
+    elif paket == 'ortsnamen':
+        L = J['orte']
+        b('  %d Orte' % len(L))
+        for n, la, lo in TEST[:10]:
+            best = min(L, key=lambda o: (o[0] - la) ** 2 + ((o[1] - lo) * math.cos(math.radians(la))) ** 2)
+            b('    %-14s → %s (%d Einw.)' % (n, best[2], best[3]))
+    elif paket == 'stuerme':
+        L = J['stuerme']
+        from collections import Counter
+        b('  %d Stürme seit 1980, Becken: %s' % (len(L), dict(Counter(x[1] for x in L))))
+        b('    2017 z. B.: ' + ', '.join('%s (%d kn)' % (x[0], x[4]) for x in L if x[2] == 2017 and x[4] >= 100)[:300])
+    elif paket == 'kabel':
+        from collections import Counter
+        b('  %d Linien: %s' % (len(J['linien']), dict(Counter(x[0] for x in J['linien']))))
+    elif paket == 'magnetfeld':
+        D = J['missweisung_zehntelgrad']
+        M = J['magn_breite_zehntelgrad']
+        b('  Epoche %s, Pol %s' % (J['epoche'], J['pol']))
+        for n, la, lo, soll in [('Kiel', 54.3, 10.1, '+4,5'), ('New York', 40.7, -74.0, '−12,8'), ('Kapstadt', -33.9, 18.4, '−25,8'), ('Tromsø', 69.6, 19.0, '+10,9'),
+                                ('Sydney', -33.9, 151.2, '+12,8'), ('Reykjavík', 64.1, -21.9, '−11,5'), ('Singapur', 1.3, 103.8, '+0,1')]:
+            i = int(la + 90) * 360 + int(lo + 180)
+            b('    %-10s Missweisung %+.1f° (Richtwert 2025 ca. %s°), magn. Breite %.1f°' % (n, D[i] / 10, soll, M[i] / 10))
+    elif paket == 'krankenhaeuser':
+        L = J['krankenhaeuser']
+        b('  %d Krankenhäuser' % len(L))
+        for n, la, lo in TEST[:10]:
+            K = [k for k in L if nahe(k[0], k[1], la, lo, 0.3)]
+            b('    %-14s %d, z. B. %s' % (n, len(K), ', '.join(k[2] for k in K[:2])))
+    elif paket == 'flughaefen':
+        L = J['flughaefen']
+        b('  %d Einträge (%d groß, %d mittel, %d Klinik-Landeplätze)' % (len(L), sum(1 for x in L if x[4] == 'G'), sum(1 for x in L if x[4] == 'M'), sum(1 for x in L if x[4] == 'H')))
+        for n, la, lo in TEST[:8]:
+            best = min((x for x in L if x[4] != 'H'), key=lambda o: (o[0] - la) ** 2 + ((o[1] - lo) * math.cos(math.radians(la))) ** 2)
+            b('    %-14s → %s %s' % (n, best[2], best[3]))
+    elif paket == 'lng_bunker':
+        b('  %d LNG-Bunkerhäfen' % len(J['haefen']))
     elif paket == 'seegebiete':
         b('  %d NAVAREA-Felder, %d Seenotleitstellen, %d Gefahrengebiete' % (len(J['navareas']), len(J['mrcc']), len(J['gefahren'])))
     elif paket == 'landmarken':
@@ -320,12 +392,14 @@ def main():
             b('  – noch nicht gebaut')
             continue
         try:
-            if paket in ('grundkarte', 'tiefen', 'hoehen', 'verkehr', 'landbedeckung', 'gebaeude', 'nachtlichter', 'gezeiten'):
+            if paket in ('grundkarte', 'tiefen', 'hoehen', 'verkehr', 'landbedeckung', 'gebaeude', 'nachtlichter', 'gezeiten', 'schiffstypen'):
                 pruefe_blockpaket(paket, p)
             elif paket == 'klima':
                 pruefe_klima(p)
             elif paket == 'wetter_tage':
                 pruefe_wetter(p)
+            elif paket in ('wasserfarbe', 'himmel'):
+                pruefe_monatsraster(p, paket)
             elif paket == 'meereis':
                 pruefe_meereis(p)
             elif paket == 'umweltzonen':
