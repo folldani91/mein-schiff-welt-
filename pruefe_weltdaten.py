@@ -144,8 +144,8 @@ def pruefe_blockpaket(paket, p):
                 a = np.frombuffer(u, np.uint8).reshape(3, Z, Z)
                 werte.append('%d %% bebaut, bis %d m' % (round(a[0].max() / 2.5), a[2].max()))
             elif mag == 'MSFY':
-                n = len(H.get('typen', []))
-                a = np.frombuffer(u, np.uint8).reshape(n, -1)
+                nt = len(H.get('typen', []))
+                a = np.frombuffer(u, np.uint8).reshape(nt, -1)
                 werte.append('/'.join(str(int(x)) for x in a.max(axis=1)))
             elif mag == 'MSFG':
                 a = np.frombuffer(u, '<u2')[:1600]
