@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       paket:
-        description: 'Welches Weltpaket soll gebaut werden? (alle = alle Pakete, neue = die 8 neuen Pakete)'
+        description: 'Welches Weltpaket soll gebaut werden? (alle = alle, neue = Gruppe 2, neue2 = Gruppe 3)'
         required: true
         default: 'alle'
         type: choice
         options:
           - alle
           - neue
+          - neue2
           - grundkarte
           - tiefen
           - hoehen
@@ -31,6 +32,17 @@ on:
           - umweltzonen
           - wale
           - seegebiete
+          - wasserfarbe
+          - offshore
+          - ortsnamen
+          - stuerme
+          - himmel
+          - kabel
+          - schiffstypen
+          - magnetfeld
+          - krankenhaeuser
+          - flughaefen
+          - lng_bunker
 
 permissions:
   contents: write
@@ -44,9 +56,11 @@ jobs:
       - id: p
         run: |
           if [ "${{ inputs.paket }}" = "alle" ]; then
-            echo 'liste=["grundkarte","tiefen","hoehen","haefen","verkehr","seezeichen","hindernisse","landmarken","klima","wetter_tage","zeitzonen","feiertage","landbedeckung","gebaeude","nachtlichter","gezeiten","meereis","umweltzonen","wale","seegebiete"]' >> "$GITHUB_OUTPUT"
+            echo 'liste=["grundkarte","tiefen","hoehen","haefen","verkehr","seezeichen","hindernisse","landmarken","klima","wetter_tage","zeitzonen","feiertage","landbedeckung","gebaeude","nachtlichter","gezeiten","meereis","umweltzonen","wale","seegebiete","wasserfarbe","offshore","ortsnamen","stuerme","himmel","kabel","schiffstypen","magnetfeld","krankenhaeuser","flughaefen","lng_bunker"]' >> "$GITHUB_OUTPUT"
           elif [ "${{ inputs.paket }}" = "neue" ]; then
             echo 'liste=["landbedeckung","gebaeude","nachtlichter","gezeiten","meereis","umweltzonen","wale","seegebiete"]' >> "$GITHUB_OUTPUT"
+          elif [ "${{ inputs.paket }}" = "neue2" ]; then
+            echo 'liste=["wasserfarbe","offshore","ortsnamen","stuerme","himmel","kabel","schiffstypen","magnetfeld","krankenhaeuser","flughaefen","lng_bunker"]' >> "$GITHUB_OUTPUT"
           else
             echo 'liste=["${{ inputs.paket }}"]' >> "$GITHUB_OUTPUT"
           fi
