@@ -1557,10 +1557,6 @@ def umweltzonen():
     eca[(polygon_raster(ECA_NORD_OSTSEE, gy, gx)) & (land == 0)] = 1
     eca[polygon_raster(ECA_MITTELMEER, gy, gx) & (land == 0)] = 4
     eca[(polygon_raster(ECA_NORWEGEN, gy, gx)) & (land == 0) & (eca == 0)] = 5
-    # Enge Fahrwasser (Inside Passage, Fjorde, Kanäle) sind im 0,1°-Raster oft „Land“ – Zonen 3 Zellen weit ins Küstenland fortsetzen
-    from scipy.ndimage import grey_dilation
-    rand_eca = grey_dilation(eca, size=(7, 7))
-    eca[(land > 0) & (eca == 0)] = rand_eca[(land > 0) & (eca == 0)]
     for i, n, *_ in ECA_ZONEN:
         log(n, int((eca == i).sum()), 'Zellen')
     # Meeresschutzgebiete
@@ -1592,7 +1588,7 @@ def umweltzonen():
 WALARTEN = [  # Spielname, wissenschaftlich, WoRMS-AphiaID
     ('Buckelwal', 'Megaptera novaeangliae', 137092), ('Blauwal', 'Balaenoptera musculus', 137090), ('Finnwal', 'Balaenoptera physalus', 137091),
     ('Zwergwal', 'Balaenoptera acutorostrata', 137087), ('Pottwal', 'Physeter macrocephalus', 137119), ('Orca', 'Orcinus orca', 137102),
-    ('Grauwal', 'Eschrichtius robustus', 137112), ('Nordkaper', 'Eubalaena glacialis', 159023), ('Südkaper', 'Eubalaena australis', 220222),
+    ('Grauwal', 'Eschrichtius robustus', 137093), ('Nordkaper', 'Eubalaena glacialis', 159023), ('Südkaper', 'Eubalaena australis', 254999),
     ('Grindwal', 'Globicephala melas', 137097), ('Großer Tümmler', 'Tursiops truncatus', 137111), ('Gemeiner Delfin', 'Delphinus delphis', 137094),
 ]
 
@@ -1601,16 +1597,7 @@ def wale():
     api = 'https://api.obis.org/v3/occurrence'
     arten = {}
     for name, wiss, aid in WALARTEN:
-        # Taxon-Nummer immer über den wissenschaftlichen Namen bei OBIS nachschlagen (feste Nummern waren teils falsch)
-        try:
-            tj = json.loads(urllib.request.urlopen(urllib.request.Request('https://api.obis.org/v3/taxon/' + urllib.parse.quote(wiss), headers={'User-Agent': 'mein-schiff-welt/1.0'}), timeout=120).read())
-            treffer = [t for t in tj.get('results', []) if t.get('scientificName') == wiss and t.get('taxonID')]
-            if treffer:
-                aid = int(treffer[0]['taxonID'])
-        except Exception as e:
-            log('  OBIS-Taxon', wiss, 'nicht abfragbar:', e, '– nutze', aid)
-        log(name, wiss, '-> Taxon', aid)
-        ziel = os.path.join(CACHE, 'obis2_%s.json' % wiss.replace(' ', '_'))
+        ziel = os.path.join(CACHE, 'obis_%d.json' % aid)
         if os.path.exists(ziel):
             arten[name] = json.load(open(ziel))
             log(name, '(gespeichert)', len(arten[name]['z']), 'Felder')
@@ -1653,7 +1640,7 @@ def wale():
                 break
             after = neu
             time.sleep(0.5)
-        arten[name] = {'w': wiss, 'taxon': aid, 'z': z, 'n': n}
+        arten[name] = {'w': wiss, 'z': z, 'n': n}
         json.dump(arten[name], open(ziel, 'w'))
         log(name, n, 'Sichtungen,', len(z), 'Felder')
     if sum(a['n'] for a in arten.values() if 'n' in a) == 0 and not any(a['z'] for a in arten.values()):
@@ -1906,7 +1893,6 @@ def wasserfarbe():
                 monate.append((a, lat, lon))
             felder = monate
             quelle = ds
-            quelle_server = urllib.parse.urlparse(server).netloc
             break
         except Exception as e:
             log('  ', ds, 'nicht nutzbar:', e)
@@ -1930,7 +1916,7 @@ def wasserfarbe():
     schreibe_paket(os.path.join(OUT, 'wasserfarbe.dat'), 'MSFA',
                    {'format': 'MSFA', 'name': 'Wasserfarbe (Chlorophyll) je Monat', 'zellen_pro_grad': Z, 'breite': 360 * Z, 'hoehe': 180 * Z, 'monate': mon, 'jahr': jahr,
                     'skala': 'uint8 = (log10(Chlorophyll mg/m³)+2)/3,5*250, 255 = keine Daten, Zeilen Süd->Nord',
-                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['NOAA ERDDAP (' + quelle_server + ') – ' + quelle]}, blobs)
+                    'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sources': ['NOAA CoastWatch ERDDAP – ' + quelle]}, blobs)
 
 
 # ---------------------------------------------------------------- 22 · Offshore-Bauwerke (Windparks, Plattformen)
