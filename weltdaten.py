@@ -35,7 +35,7 @@ Weltdaten für TUI Cruises Kapitän – baut weltweite Zusatzpakete für den Ord
 
 Gemeinsames Paketformat (.dat):  4 Zeichen Kennung | uint32 Version | uint32 Kopflänge | JSON-Kopf | gzip-Blöcke
 """
-import csv, gzip, io, json, math, os, struct, sys, time, urllib.error, urllib.parse, urllib.request, zipfile
+import csv, gzip, io, json, math, os, re, struct, sys, time, urllib.error, urllib.parse, urllib.request, zipfile
 import numpy as np
 
 OUT = 'out'
@@ -1095,7 +1095,10 @@ def gebaeude():
 
 
 # ---------------------------------------------------------------- 15 · Nachtlichter (NASA Black Marble)
-NACHT_URLS = ['https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
+NACHT_URLS = ['https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
+              'https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144897/BlackMarble_2016_3km_geo.tif',
+              'https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/79000/79765/dnb_land_ocean_ice.2012.13500x6750_geo.tif',
+              'https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_gray_geo.tif',
               'https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144897/BlackMarble_2016_3km_geo.tif',
               'https://eoimages.gsfc.nasa.gov/images/imagerecords/79000/79765/dnb_land_ocean_ice.2012.13500x6750_geo.tif']
 
@@ -1112,13 +1115,28 @@ def nacht_bloecke(a, Z, B):
     return out
 
 
+def nur_ipv4():
+    """Manche Server sind von GitHub aus nur über IPv4 erreichbar ("Network is unreachable" bei IPv6)."""
+    import socket
+    if getattr(socket, '_nur_v4', False):
+        return
+    orig = socket.getaddrinfo
+
+    def v4(*a, **k):
+        r = orig(*a, **k)
+        return [x for x in r if x[0] == socket.AF_INET] or r
+    socket.getaddrinfo = v4
+    socket._nur_v4 = True
+
+
 def nachtlichter():
+    nur_ipv4()
     import rasterio
     from rasterio.enums import Resampling
     Z, B = 40, 5
     a = None
     for u in NACHT_URLS:
-        p = lade(u, os.path.join(CACHE, os.path.basename(u)), min_bytes=5_000_000, kopf=BROWSER)
+        p = lade(u, os.path.join(CACHE, os.path.basename(u)), versuche=2, min_bytes=5_000_000, kopf=BROWSER)
         if not p:
             continue
         try:
@@ -1207,22 +1225,50 @@ def gezeiten():
     if not z:
         sys.exit('EOT20-Gezeitenmodell nicht ladbar (SEANOE)')
     import re
-    with zipfile.ZipFile(z) as zf:
-        namen = [n for n in zf.namelist() if n.lower().endswith('.nc') and 'ocean' in n.lower()]
-        F = {}
-        for k in GEZ_KONST:
-            m = [n for n in namen if re.search(r'(^|/)%s_' % k, n, re.I)]
-            if not m:
-                sys.exit('Gezeitenkonstante %s fehlt im EOT20-Archiv' % k)
-            ziel = os.path.join(CACHE, 'eot_' + k + '.nc')
-            if not os.path.exists(ziel):
-                with zf.open(m[0]) as s, open(ziel, 'wb') as d:
-                    while True:
-                        b = s.read(1 << 22)
-                        if not b:
-                            break
-                        d.write(b)
-            F[k] = ziel
+    # alle .nc-Dateien finden – auch in Zip-Archiven innerhalb des Archivs
+    nc = {}
+
+    def durchsuchen(pfad, tiefe=0):
+        with zipfile.ZipFile(pfad) as zf:
+            namen = zf.namelist()
+            if tiefe == 0:
+                log('Archiv enthält', len(namen), 'Einträge, z. B.:', ', '.join(namen[:12]))
+            for n in namen:
+                nl = n.lower()
+                if nl.endswith('.zip') and tiefe < 2:
+                    ziel = os.path.join(CACHE, 'eot_innen_' + os.path.basename(n))
+                    if not os.path.exists(ziel):
+                        with zf.open(n) as q, open(ziel + '.teil', 'wb') as d:
+                            while True:
+                                bb = q.read(1 << 24)
+                                if not bb:
+                                    break
+                                d.write(bb)
+                        os.replace(ziel + '.teil', ziel)
+                    durchsuchen(ziel, tiefe + 1)
+                elif nl.endswith('.nc') and 'load' not in nl:
+                    base = os.path.basename(nl)
+                    for k in GEZ_KONST:
+                        kl = k.lower()
+                        if re.match(r'^%s([_.\-]|$)' % kl, base) or re.search(r'[_\-]%s[_.\-]' % kl, base):
+                            gut = 2 if 'ocean' in nl else 1
+                            if k not in nc or gut > nc[k][2]:
+                                nc[k] = (pfad, n, gut)
+    durchsuchen(z)
+    log('Gefundene Konstanten:', ', '.join('%s=%s' % (k, os.path.basename(v[1])) for k, v in sorted(nc.items())))
+    F = {}
+    for k in GEZ_KONST:
+        if k not in nc:
+            sys.exit('Gezeitenkonstante %s fehlt im EOT20-Archiv' % k)
+        ziel = os.path.join(CACHE, 'eot_' + k + '.nc')
+        if not os.path.exists(ziel):
+            with zipfile.ZipFile(nc[k][0]) as zf, zf.open(nc[k][1]) as q, open(ziel, 'wb') as d:
+                while True:
+                    bb = q.read(1 << 22)
+                    if not bb:
+                        break
+                    d.write(bb)
+        F[k] = ziel
     gitter = {}
     for k in GEZ_KONST:
         ds = netCDF4.Dataset(F[k])
@@ -1687,29 +1733,71 @@ def hafen_felder():
 
 
 def worldbank_zips(stichworte):
-    """Download-Links aus dem Weltbank-Katalog der Verkehrsdichte (Datensatz 0037580)."""
-    api = 'https://datacatalogapi.worldbank.org/ddhxext/DatasetView?dataset_unique_id=0037580'
+    """Download-Links aus dem Weltbank-Katalog der Verkehrsdichte (Datensatz 0037580).
+    Der Katalog drosselt (HTTP 429) – daher Wartezeiten, mehrere Zugänge, Zwischenspeicher und als letzte Stufe direkte Dateiadressen."""
     links = set()
-    try:
-        j = json.loads(urllib.request.urlopen(urllib.request.Request(api, headers={'User-Agent': 'mein-schiff-welt/1.0'}), timeout=120).read())
+    cache = os.path.join(CACHE, 'wb_0037580_links.json')
+    if os.path.exists(cache):
+        links = set(json.load(open(cache)))
+        log('Weltbank-Links aus Zwischenspeicher:', len(links))
 
-        def such(o):
-            if isinstance(o, dict):
-                for v in o.values():
-                    such(v)
-            elif isinstance(o, list):
-                for v in o:
-                    such(v)
-            elif isinstance(o, str) and o.startswith('http') and o.lower().endswith('.zip'):
-                links.add(o)
-        such(j)
-    except Exception as e:
-        log('Weltbank-Katalog nicht lesbar:', e)
+    def such(o):
+        if isinstance(o, dict):
+            for v in o.values():
+                such(v)
+        elif isinstance(o, list):
+            for v in o:
+                such(v)
+        elif isinstance(o, str):
+            for m in re.findall(r'https?://[^\s"\'<>]+?\.zip', o, re.I):
+                links.add(m)
+
+    zugaenge = ['https://datacatalogapi.worldbank.org/ddhxext/DatasetView?dataset_unique_id=0037580',
+                'https://ddh-openapi.worldbank.org/dataset/view?dataset_unique_id=0037580',
+                'https://datacatalog.worldbank.org/search/dataset/0037580']
+    if not any('passenger' in l.lower() for l in links):
+        for runde in range(4):
+            for api in zugaenge:
+                try:
+                    roh = urllib.request.urlopen(urllib.request.Request(api, headers=BROWSER), timeout=120).read().decode('utf-8', 'replace')
+                    try:
+                        such(json.loads(roh))
+                    except ValueError:
+                        such(roh)
+                    log('Weltbank-Katalog gelesen:', api, '->', len(links), 'ZIP-Links')
+                except Exception as e:
+                    log('Weltbank-Katalog nicht lesbar:', api, e)
+                if any('passenger' in l.lower() for l in links):
+                    break
+                time.sleep(20)
+            if any('passenger' in l.lower() for l in links):
+                break
+            warte = 90 * (runde + 1)
+            log('Katalog gedrosselt – warte', warte, 's')
+            time.sleep(warte)
+    # letzte Stufe: Dateiadressen direkt ausprobieren (Datensatz liegt unter DR00454xx)
+    if not any('passenger' in l.lower() for l in links):
+        log('Probiere direkte Dateiadressen der Weltbank …')
+        namen = ['ShipDensity_Commercial1.zip', 'ShipDensity_Fishing1.zip', 'ShipDensity_OilGas1.zip', 'ShipDensity_Oil_Gas1.zip',
+                 'ShipDensity_Passenger1.zip', 'ShipDensity_Leisure1.zip', 'shipdensity_commercial.zip', 'shipdensity_fishing.zip',
+                 'shipdensity_oilgas.zip', 'shipdensity_passenger.zip', 'shipdensity_leisure.zip']
+        for dr in range(45395, 45420):
+            for n in namen:
+                u = 'https://datacatalogfiles.worldbank.org/ddh-published/0037580/DR%07d/%s' % (dr, n)
+                try:
+                    r = urllib.request.urlopen(urllib.request.Request(u, method='HEAD', headers=BROWSER), timeout=30)
+                    if r.status == 200 and int(r.headers.get('Content-Length') or 0) > 5_000_000:
+                        log('  gefunden:', u)
+                        links.add(u)
+                except Exception:
+                    pass
+    if links:
+        json.dump(sorted(links), open(cache, 'w'))
     out = {}
     for k, worte in stichworte.items():
         for l in sorted(links):
             n = l.lower().rsplit('/', 1)[-1]
-            if any(w in n for w in worte):
+            if any(w in n for w in worte) and 'global' not in n:
                 out[k] = l
                 break
     log('Gefundene Schiffstyp-Dateien:', out)
@@ -1717,36 +1805,79 @@ def worldbank_zips(stichworte):
 
 
 # ---------------------------------------------------------------- 21 · Wasserfarbe (Chlorophyll, NOAA CoastWatch)
-ERDDAP_CHL = [('https://coastwatch.pfeg.noaa.gov/erddap/griddap/', 'erdMH1chlamday', 'chlorophyll'),
+ERDDAP_CHL = [('https://coastwatch.pfeg.noaa.gov/erddap/griddap/', 'erdMH1chlamday_R2022SQ', 'chlorophyll'),
+              ('https://coastwatch.pfeg.noaa.gov/erddap/griddap/', 'erdMH1chlamday', 'chlorophyll'),
+              ('https://oceanwatch.pifsc.noaa.gov/erddap/griddap/', 'esa-cci-chla-monthly-v6-0', 'chlor_a'),
+              ('https://oceanwatch.pifsc.noaa.gov/erddap/griddap/', 'aqua_chla_monthly_2018_0', 'chlor_a'),
               ('https://coastwatch.noaa.gov/erddap/griddap/', 'noaacwNPPVIIRSSQchlaMonthly', 'chlor_a'),
               ('https://coastwatch.pfeg.noaa.gov/erddap/griddap/', 'nesdisVHNSQchlaMonthly', 'chlor_a')]
+
+
+def erddap_info(server, ds):
+    """Achsen (Name, Schrittweite) und Zeitspanne eines ERDDAP-Datensatzes."""
+    info = json.loads(urllib.request.urlopen(urllib.request.Request(server.replace('griddap/', 'info/') + ds + '/index.json', headers=BROWSER), timeout=120).read())
+    spalten = info['table']['columnNames']
+    iT, iV, iA, iW = spalten.index('Row Type'), spalten.index('Variable Name'), spalten.index('Attribute Name'), spalten.index('Value')
+    achsen, zeit, variablen = [], None, set()
+    for r in info['table']['rows']:
+        if r[iT] == 'dimension':
+            m = re.search(r'averageSpacing=([-0-9.eE+]+)', r[iW] or '')
+            achsen.append((r[iV], float(m.group(1)) if m else None))
+        elif r[iT] == 'variable':
+            variablen.add(r[iV])
+        elif r[iT] == 'attribute' and r[iV] == 'time' and r[iA] == 'actual_range':
+            zeit = [float(x) for x in str(r[iW]).split(',')]
+    return achsen, zeit, variablen
 
 
 def wasserfarbe():
     import netCDF4
     Z = 4  # 0,25°
-    jahr = time.gmtime().tm_year - 2
     felder = None
     quelle = None
+    jahr = None
     for server, ds, var in ERDDAP_CHL:
         try:
-            info = urllib.request.urlopen(urllib.request.Request(server.replace('griddap/', 'info/') + ds + '/index.json', headers=BROWSER), timeout=120).read()
-            dims = [r[2] for r in json.loads(info)['table']['rows'] if r[0] == 'dimension']
-            log('Quelle', ds, 'Dimensionen', dims)
+            achsen, zeit, variablen = erddap_info(server, ds)
+            log('Quelle', ds, 'Achsen', achsen, 'Zeit', zeit)
+            if var not in variablen:
+                var = next((v for v in ('chlor_a', 'chlorophyll', 'chla') if v in variablen), var)
+            # letztes vollständiges Jahr im Datensatz
+            ende = time.gmtime(zeit[1]) if zeit else time.gmtime()
+            jahr = ende.tm_year - 1 if ende.tm_mon < 12 else ende.tm_year
+            if zeit and time.gmtime(zeit[0]).tm_year > jahr:
+                raise IOError('Datensatz hat kein ganzes Jahr')
+            sel_achsen = []
+            for name, sp in achsen:
+                n = name.lower()
+                if n == 'time':
+                    sel_achsen.append(None)
+                elif n.startswith('lat'):
+                    st = max(1, int(round(0.25 / abs(sp)))) if sp else 1
+                    sel_achsen.append('[(89.9):%d:(-89.9)]' % st if (sp or -1) < 0 else '[(-89.9):%d:(89.9)]' % st)
+                elif n.startswith('lon'):
+                    st = max(1, int(round(0.25 / abs(sp)))) if sp else 1
+                    sel_achsen.append('[(-179.9):%d:(179.9)]' % st)
+                else:  # altitude / zlev / depth
+                    sel_achsen.append('[0]')
             monate = []
             for m in range(1, 13):
-                ziel = os.path.join(CACHE, 'chl_%s_%02d.nc' % (ds, m))
+                ziel = os.path.join(CACHE, 'chl_%s_%d_%02d.nc' % (ds, jahr, m))
                 if not os.path.exists(ziel):
-                    zeit = '(%d-%02d-15T00:00:00Z)' % (jahr, m)
-                    sel = '[%s]' % zeit + ('[(0.0)]' if 'altitude' in dims or 'zlev' in dims else '') + '[(89.9):6:(-89.9)][(-179.9):6:(179.9)]'
+                    zt = '[(%d-%02d-15T00:00:00Z)]' % (jahr, m)
+                    sel = ''.join(zt if a is None else a for a in sel_achsen)
                     url = server + ds + '.nc?' + var + urllib.parse.quote(sel, safe='():[],.-TZ')
-                    if not lade(url, ziel, versuche=3, min_bytes=100_000, kopf=BROWSER):
+                    if not lade(url, ziel, versuche=2, min_bytes=100_000, kopf=BROWSER):
                         raise IOError('Monat %d nicht ladbar' % m)
                 d = netCDF4.Dataset(ziel)
                 a = np.ma.filled(d.variables[var][:].astype(np.float32), np.nan).squeeze()
                 lat = np.array(d.variables['latitude'][:])
                 lon = np.array(d.variables['longitude'][:])
                 d.close()
+                if lon.max() > 180.5:  # 0…360 -> -180…180
+                    k = np.argsort(((lon + 180) % 360) - 180)
+                    lon = (((lon + 180) % 360) - 180)[k]
+                    a = a[:, k]
                 monate.append((a, lat, lon))
             felder = monate
             quelle = ds
