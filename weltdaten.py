@@ -1818,15 +1818,20 @@ def erddap_info(server, ds):
     info = json.loads(urllib.request.urlopen(urllib.request.Request(server.replace('griddap/', 'info/') + ds + '/index.json', headers=BROWSER), timeout=120).read())
     spalten = info['table']['columnNames']
     iT, iV, iA, iW = spalten.index('Row Type'), spalten.index('Variable Name'), spalten.index('Attribute Name'), spalten.index('Value')
-    achsen, zeit, variablen = [], None, set()
+    achsen, zeit, variablen, bereich = [], None, set(), {}
     for r in info['table']['rows']:
         if r[iT] == 'dimension':
             m = re.search(r'averageSpacing=([-0-9.eE+]+)', r[iW] or '')
             achsen.append((r[iV], float(m.group(1)) if m else None))
         elif r[iT] == 'variable':
             variablen.add(r[iV])
-        elif r[iT] == 'attribute' and r[iV] == 'time' and r[iA] == 'actual_range':
-            zeit = [float(x) for x in str(r[iW]).split(',')]
+        elif r[iT] == 'attribute' and r[iA] == 'actual_range':
+            try:
+                bereich[r[iV]] = [float(x) for x in str(r[iW]).split(',')]
+            except ValueError:
+                pass
+    zeit = bereich.get('time')
+    achsen = [(n, sp, bereich.get(n)) for n, sp in achsen]
     return achsen, zeit, variablen
 
 
@@ -1849,16 +1854,19 @@ def wasserfarbe():
             if zeit and time.gmtime(zeit[0]).tm_year > jahr:
                 raise IOError('Datensatz hat kein ganzes Jahr')
             sel_achsen = []
-            for name, sp in achsen:
+            for name, sp, rng in achsen:
                 n = name.lower()
                 if n == 'time':
                     sel_achsen.append(None)
                 elif n.startswith('lat'):
                     st = max(1, int(round(0.25 / abs(sp)))) if sp else 1
-                    sel_achsen.append('[(89.9):%d:(-89.9)]' % st if (sp or -1) < 0 else '[(-89.9):%d:(89.9)]' % st)
+                    lo, hi = (max(rng[0], -89.9), min(rng[1], 89.9)) if rng else (-89.9, 89.9)
+                    sel_achsen.append('[(%.4f):%d:(%.4f)]' % ((hi, st, lo) if (sp or -1) < 0 else (lo, st, hi)))
                 elif n.startswith('lon'):
+                    # manche Datensätze laufen 0…360 statt −180…180 – Abfrage immer im echten Bereich
                     st = max(1, int(round(0.25 / abs(sp)))) if sp else 1
-                    sel_achsen.append('[(-179.9):%d:(179.9)]' % st)
+                    lo, hi = (rng[0] + 0.01, rng[1] - 0.01) if rng else (-179.9, 179.9)
+                    sel_achsen.append('[(%.4f):%d:(%.4f)]' % ((hi, st, lo) if (sp or 1) < 0 else (lo, st, hi)))
                 else:  # altitude / zlev / depth
                     sel_achsen.append('[0]')
             monate = []
